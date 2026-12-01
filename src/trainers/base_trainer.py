@@ -128,6 +128,8 @@ class BaseTrainer(ABC):
             "best_epoch": self.best_epoch,
             "attempt": 0,
             "run_id": self.run_dir.name,
+            "scheduler_batch_step_count": 0,
+            "scheduler_epoch_step_count": 0,
         }
         self.stop_training = False
 
@@ -140,8 +142,6 @@ class BaseTrainer(ABC):
         self._scheduler_t_max_epochs: Optional[int] = None
         self._scheduler_max_batch_steps: int = 0
         self._scheduler_max_epoch_steps: int = 0
-        self._scheduler_batch_step_count: int = 0
-        self._scheduler_epoch_step_count: int = 0
 
         # ── callbacks ───────────────────────────────────────────────────
         if callbacks is None:
@@ -511,8 +511,8 @@ class BaseTrainer(ABC):
         self._scheduler_t_max_epochs = t_max_epochs
         self._scheduler_max_batch_steps = total_steps
         self._scheduler_max_epoch_steps = t_max_epochs
-        self._scheduler_batch_step_count = 0
-        self._scheduler_epoch_step_count = 0
+        self.trainer_state["scheduler_batch_step_count"] = 0
+        self.trainer_state["scheduler_epoch_step_count"] = 0
 
         if t_max_epochs == epochs:
             t_max_str = f"t_max={t_max_epochs} (=epochs)"
@@ -604,13 +604,10 @@ class BaseTrainer(ABC):
         stepped = self.precision.step(self.optimizer)
 
         if stepped and self.scheduler and self._scheduler_step_freq == "batch":
-            # Guard: do not step past the scheduler horizon.
-            if (
-                self._scheduler_max_batch_steps <= 0
-                or self._scheduler_batch_step_count < self._scheduler_max_batch_steps
-            ):
+            count = self.trainer_state["scheduler_batch_step_count"]
+            if self._scheduler_max_batch_steps <= 0 or count < self._scheduler_max_batch_steps:
                 self.scheduler.step()
-                self._scheduler_batch_step_count += 1
+                self.trainer_state["scheduler_batch_step_count"] = count + 1
 
         return grad_norm
 
@@ -675,14 +672,11 @@ class BaseTrainer(ABC):
                 return
             self.scheduler.step(v)
         else:
-            # Fixed-horizon schedulers: guard against stepping past t_max.
-            if (
-                self._scheduler_max_epoch_steps > 0
-                and self._scheduler_epoch_step_count >= self._scheduler_max_epoch_steps
-            ):
+            count = self.trainer_state["scheduler_epoch_step_count"]
+            if self._scheduler_max_epoch_steps > 0 and count >= self._scheduler_max_epoch_steps:
                 return
             self.scheduler.step()
-            self._scheduler_epoch_step_count += 1
+            self.trainer_state["scheduler_epoch_step_count"] = count + 1
 
     def _build_logs(
         self,
