@@ -19,6 +19,7 @@ class Encoder(nn.Module):
         device: torch.device | str,
         forward_expansion: int,
         dropout: float,
+        norm_type: str = "pre",
         max_len: int = 1000,
     ) -> None:
         super().__init__()
@@ -40,6 +41,7 @@ class Encoder(nn.Module):
                     heads=heads,
                     dropout=dropout,
                     forward_expansion=forward_expansion,
+                    norm_type=norm_type,
                 )
                 for _ in range(num_layers)
             ]
@@ -48,7 +50,9 @@ class Encoder(nn.Module):
         self.dropout: nn.Dropout = nn.Dropout(dropout)
 
     def forward(
-        self, x: torch.Tensor, mask: Optional[torch.Tensor] = None
+        self,
+        x: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -58,7 +62,7 @@ class Encoder(nn.Module):
         Returns:
             (B, num_patches, embed_size)
         """
-        out: torch.Tensor = self.dropout(self.input_layer(x))
+        out: torch.Tensor = self.input_layer(x)  # dropout applied inside
 
         for layer in self.layers:
             out = layer(out, out, out, mask)
