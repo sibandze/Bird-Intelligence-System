@@ -1,1 +1,28 @@
 # configs/config.yaml
+# Per-run overrides on top of configs/default_configs.yaml.
+#
+# Leave this file empty (just this comment block) to use defaults.
+# Add a section here only when deviating from a default for a specific
+# experiment.
+#
+# Example — temporarily disable label smoothing for an ablation:
+#
+#   training:
+#     label_smoothing: 0.0
+#
+# Example — reproduce the pre-Phase-2 Post-LN baseline:
+#
+#   model:
+#     norm_type: "post"
+#     init_std: null
+#   window:
+#     strategy: "sliding"
+#   data:
+#     split_by_individual: false
+#   training:
+#     weight_decay: 0.01
+#     label_smoothing: 0.0
+#     t_max: null
+#     smoothing_window: 1
+#     min_delta: 0.0
+#     early_stop_below_lr: null
