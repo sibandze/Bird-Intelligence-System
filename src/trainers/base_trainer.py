@@ -38,56 +38,39 @@ class BaseTrainer(ABC):
     Overridable hooks (sensible defaults)
     --------------------------------------
     _on_pre_train           – runs after checkpoint resume, before the epoch loop
-    _restore_best_from_state– restore subclass-specific best-tracking keys from a checkpoint
     _post_train             – post-training work (e.g. test evaluation) → result dict
     _print_train_init       – startup banner
     _print_epoch_summary    – one-line per-epoch log
     get_wandb_metrics       – trainer-owned filter deciding what's a W&B metric
 
-    Epoch-metadata contract (see callbacks.py)
-    ------------------------------------------
-    BaseTrainer is responsible for placing these fields into the ``logs``
-    dict that is dispatched to callbacks at the end of each epoch:
+    Scheduler horizon (``training.t_max``)
+    --------------------------------------
+    ``training.t_max`` (integer or null) controls how many epochs the
+    LR schedule runs before bottoming out at ``min_lr``. When ``null``,
+    it defaults to ``training.epochs`` (matching historical behavior).
 
-        "epoch"    : 1-indexed local epoch
-        "attempt"  : resume attempt counter (0 = fresh run, 1 = resumed once, …)
-        "run_id"   : stable identifier (run_dir.name)
+    Setting ``t_max < epochs`` lets the cosine complete before early
+    stopping fires; the epoch loop continues at ``min_lr`` for any
+    remaining epochs. This file guards the scheduler step so cosine
+    does not oscillate back up past its horizon.
 
-    ``JSONLoggerCallback`` additionally persists ``global_epoch`` derived
-    from its own on-disk history. Other callbacks must not treat these as
-    numeric metrics (PlotMetricsCallback excludes them automatically).
-
-    W&B metrics ownership
-    ---------------------
-    ``wandb_exclude_keys`` lists ``logs`` keys that are metadata, not
-    metrics. Subclasses extend it (``BaseTrainer.wandb_exclude_keys |
-    {"my_key"}``) rather than overriding ``get_wandb_metrics``.
-    ``WandBLoggerCallback`` calls ``get_wandb_metrics`` and logs the
-    result — it does not decide what is a metric.
-
-    W&B observability contract
-    --------------------------
-    ``WandBLoggerCallback`` must never crash training. Any exception
-    raised from ``get_wandb_metrics`` (including ``ValueError`` for a
-    missing ``epoch``) is caught by the logger, counted toward the
-    three-strike disable, and dropped. W&B is observability; a bad
-    metric filter is a logging bug, not a training bug.
+    Optimizer param groups
+    ----------------------
+    LayerNorm weights, all biases, and any parameter with
+    ``dim() <= 1`` are placed in a no-decay group. Everything else
+    gets ``training.weight_decay``. This is standard transformer
+    practice and prevents LN γ from collapsing under strong decay.
     """
 
     _weight_decay_default: float = 1e-4
 
-    # Keys in ``logs`` that are metadata, not metrics. They are dispatched
-    # to callbacks but must not be logged as numeric W&B metrics. Subclasses
-    # extend this set — they do not replace it, and they do not touch the
-    # logger. ``epoch`` is intentionally NOT in this set: it is both the
-    # step and a metric so the W&B table view matches the console.
     wandb_exclude_keys: frozenset = frozenset(
         {
             "attempt",
             "run_id",
             "objective",
             "global_epoch",
-            "train_total",  # raw sample count; not a signal, pollutes chart list
+            "train_total",
         }
     )
 
@@ -102,11 +85,7 @@ class BaseTrainer(ABC):
         self.run_dir.mkdir(exist_ok=True, parents=True)
 
         # ── device & precision ──────────────────────────────────────────
-        self.device = torch.device(
-            config["training"].get("device", "cuda")
-            if torch.cuda.is_available()
-            else "cpu"
-        )
+        self.device = self._resolve_device(config["training"].get("device", "cuda"))
         self.precision = PrecisionManager(
             enabled=config["training"].get("mixed_precision", {}).get("enabled", True),
             device=self.device.type,
@@ -126,7 +105,6 @@ class BaseTrainer(ABC):
             self.git_hash = None
 
         # ── best-metric tracking ────────────────────────────────────────
-        # Subclasses must set best_monitor / best_mode before super().__init__().
         if not hasattr(self, "best_monitor"):
             self.best_monitor = "val_loss"
         if not hasattr(self, "best_mode"):
@@ -141,24 +119,29 @@ class BaseTrainer(ABC):
                 f"best_monitor must be a non-empty string, got {self.best_monitor!r}"
             )
 
-        # Distinct "no best yet" state - replaces inf/0.0
         self.best_metric_value: Optional[float] = None
         self.best_epoch: Optional[int] = None
         self._has_best: bool = False
 
-        # ── trainer_state (contract for callbacks & mlops) ──────────────
         self.trainer_state: Dict[str, Any] = {
-            "best_metric": self.best_metric_value,  # None = no valid best yet
-            "best_epoch": self.best_epoch,  # None = no valid best yet
-            "attempt": 0,  # resume attempt counter
-            "run_id": self.run_dir.name,  # stable run identifier
+            "best_metric": self.best_metric_value,
+            "best_epoch": self.best_epoch,
+            "attempt": 0,
+            "run_id": self.run_dir.name,
         }
         self.stop_training = False
 
-        # Populated by _setup_scheduler(); declared here so external
-        # diagnostics can safely access them before scheduling is configured.
+        # Scheduler-horizon tracking; populated by _setup_scheduler().
+        # Zero guards mean "unset" — step calls are guarded by the
+        # specific subclass or by _setup_scheduler always running first.
         self._effective_warmup_steps: Optional[int] = None
         self._warmup_source: str = "uninitialized"
+        self._scheduler_step_freq: str = "epoch"
+        self._scheduler_t_max_epochs: Optional[int] = None
+        self._scheduler_max_batch_steps: int = 0
+        self._scheduler_max_epoch_steps: int = 0
+        self._scheduler_batch_step_count: int = 0
+        self._scheduler_epoch_step_count: int = 0
 
         # ── callbacks ───────────────────────────────────────────────────
         if callbacks is None:
@@ -175,34 +158,21 @@ class BaseTrainer(ABC):
 
     def train(self, df) -> Dict[str, Any]:
         """Main training loop — template method calling subclass hooks."""
-        # 0. Seed for reproducible model init / data splits
         self._set_seed()
 
-        # 1. Data
         self.get_dataloaders(df)
-
-        # 2. Model
         self.model = self._build_model()
         self._print_train_init()
 
-        # 3. Optimizer & scheduler
         self._setup_optimizer()
         self._setup_scheduler()
 
-        # 4. Resume (loads model / optimizer / scheduler / RNG / callback
-        #    state, and increments trainer_state["attempt"])
         resume_epoch = self._resume_checkpoint()
 
-        # 5. Pre-train hook (compile, save label maps, …)
         self._on_pre_train()
 
-        # 6. Callbacks — train begin
         self.cb_runner.on_train_begin(self)
 
-        # 7-8 wrap in try/finally so on_train_end ALWAYS fires
-        # (wandb.finish, checkpoint flush, report writers) even when
-        # _train_epoch, _validate_epoch, _update_best, _build_logs,
-        # on_epoch_end, or _post_train raises.
         try:
             epochs = self.config["training"]["epochs"]
             self._last_train_metrics: Dict[str, float] = {}
@@ -238,7 +208,6 @@ class BaseTrainer(ABC):
                 self._print_epoch_summary(logs)
                 self.cb_runner.on_epoch_end(self, epoch, logs)
 
-            # 8. Post-train (test evaluation)
             results = self._post_train()
             self.results = results
             self.trainer_state["test_results"] = results
@@ -254,65 +223,32 @@ class BaseTrainer(ABC):
     # ==================================================================
 
     @abstractmethod
-    def _get_default_callbacks(self) -> List[Callback]:
-        """Return the default callback list for this trainer type."""
-        ...
+    def _get_default_callbacks(self) -> List[Callback]: ...
 
     @abstractmethod
-    def get_dataloaders(self, df):
-        """Build data loaders. Must set at least self.train_loader and
-        self.val_loader."""
-        ...
+    def get_dataloaders(self, df): ...
 
     @abstractmethod
-    def _build_model(self) -> nn.Module:
-        """Construct and return the model (already on self.device)."""
-        ...
+    def _build_model(self) -> nn.Module: ...
 
     @abstractmethod
-    def _train_epoch(self, epoch: int) -> Dict[str, float]:
-        """
-        Run one training epoch.
-
-        Available instance attrs: train_loader, model, optimizer,
-        precision, device, scheduler, _scheduler_step_freq.
-
-        Returns a dict with at least ``train_loss``.
-        May include ``avg_grad_norm`` and ``train_total`` for logging.
-        When ``train_total`` is present, ``samples_per_sec`` is
-        computed automatically in ``_build_logs``.
-        """
-        ...
+    def _train_epoch(self, epoch: int) -> Dict[str, float]: ...
 
     @abstractmethod
-    def _validate_epoch(self, epoch: int) -> Dict[str, float]:
-        """
-        Run one validation epoch.
-
-        Returns a dict with validation metrics (e.g. ``val_loss``, ``val_acc``)
-        when validation data is available.
-
-        Returns an empty dict when validation data is unavailable. Do not
-        synthesize zero-valued metrics for missing validation data.
-        """
-        ...
+    def _validate_epoch(self, epoch: int) -> Dict[str, float]: ...
 
     # ==================================================================
     # Overridable hooks — sensible defaults
     # ==================================================================
 
     def _on_pre_train(self):
-        """Called after model/scheduler/checkpoint setup, before the epoch
-        loop. Use for compilation, saving label maps, writing run manifests,
-        etc."""
+        """Called after model/scheduler/checkpoint setup, before the
+        epoch loop."""
 
     def _post_train(self) -> Dict[str, Any]:
-        """Post-training work (e.g. test evaluation). Returns the final
-        result dict that ``train()`` will return."""
         return {}
 
     def _print_train_init(self):
-        """Startup banner. Override to append subclass-specific info."""
         num_params = sum(p.numel() for p in self.model.parameters())
         trainable_params = sum(
             p.numel() for p in self.model.parameters() if p.requires_grad
@@ -346,10 +282,6 @@ class BaseTrainer(ABC):
             else "None (no best yet)"
         )
 
-        # Supervised and SSL report different accuracy concepts under
-        # different keys. Do not collapse them into one label — the
-        # distinction (window vs recording, contrastive vs supervised)
-        # is what W&B, JSON logs, and the plot callback all preserve.
         parts = [
             f"Epoch {logs['epoch']}/{self.config['training']['epochs']}",
             f"{logs['epoch_time_sec']:.1f}s",
@@ -364,17 +296,28 @@ class BaseTrainer(ABC):
             parts.append(f"Val Loss: {_fmt(logs['val_loss'])}")
         if "val_acc" in logs:
             parts.append(f"Val Acc (recording): {_fmt(logs['val_acc'])}")
+        if "val_top5_acc" in logs:
+            parts.append(f"Val Top5: {_fmt(logs['val_top5_acc'])}")
+        if "val_macro_f1" in logs:
+            parts.append(f"Val F1: {_fmt(logs['val_macro_f1'])}")
+        if "val_acc_smoothed" in logs:
+            parts.append(f"Val Acc (smoothed): {_fmt(logs['val_acc_smoothed'])}")
         if "val_window_acc" in logs:
             parts.append(f"Val Win Acc (window): {_fmt(logs['val_window_acc'])}")
         if "val_contrastive_acc" in logs:
             parts.append(f"Val Cont Acc: {_fmt(logs['val_contrastive_acc'])}")
 
-        # If no val metrics at all
         if not any(
             k in logs
-            for k in ("val_loss", "val_acc", "val_window_acc", "val_contrastive_acc")
+            for k in (
+                "val_loss",
+                "val_acc",
+                "val_window_acc",
+                "val_contrastive_acc",
+            )
         ):
             parts.append("Val: N/A")
+
         parts.append(f"Best: {best_str}")
         parts.append(f"LR: {_fmt(logs.get('learning_rate_this_epoch'), '.2e')}")
 
@@ -385,29 +328,7 @@ class BaseTrainer(ABC):
     # ==================================================================
 
     def get_wandb_metrics(self, logs: Dict[str, Any]) -> Dict[str, Any]:
-        """Trainer-owned filter: which keys from ``logs`` are W&B metrics.
-
-        Filters out:
-
-        * metadata keys listed in ``wandb_exclude_keys`` (``attempt``,
-          ``run_id``, ``objective``, ``global_epoch``, ``train_total``)
-        * any key whose value is ``None`` (e.g. ``best_metric`` /
-          ``best_epoch`` on runs with no validation data, or
-          ``val_loss`` / ``val_acc`` on empty-val runs)
-
-        Raises ``ValueError`` if ``epoch`` is missing or ``None``.
-
-        The ``ValueError`` is *not* fatal to training: ``WandBLoggerCallback``
-        wraps this call in its own ``try``/``except``, counts the failure
-        toward the three-strike disable, and continues training. The
-        raise is fail-visible, not fail-crash — W&B stops logging, the
-        run does not die.
-
-        ``epoch`` is included naturally (not in ``wandb_exclude_keys``).
-        If a subclass mistakenly adds ``"epoch"`` to its exclude set, the
-        logger's ``metrics["epoch"]`` raises ``KeyError`` — also caught
-        inside the logger's ``try`` and counted as a W&B failure.
-        """
+        """Trainer-owned filter: which keys from ``logs`` are W&B metrics."""
         epoch = logs.get("epoch")
         if epoch is None:
             raise ValueError("logs must contain 1-indexed 'epoch' for W&B logging")
@@ -417,10 +338,26 @@ class BaseTrainer(ABC):
             if k not in self.wandb_exclude_keys and v is not None
         }
 
+    def _resolve_device(self, requested: str) -> torch.device:
+        """Resolve ``requested`` to an actual device, honoring explicit
+        ``cpu`` / ``mps`` and only falling back when truly unavailable."""
+        requested = str(requested).lower()
+        if requested == "cuda":
+            if torch.cuda.is_available():
+                return torch.device("cuda")
+            logger.warning("CUDA requested but not available; using CPU")
+            return torch.device("cpu")
+        if requested == "mps":
+            mps_ok = (
+                hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+            )
+            if mps_ok:
+                return torch.device("mps")
+            logger.warning("MPS requested but not available; using CPU")
+            return torch.device("cpu")
+        return torch.device(requested)
+
     def _set_seed(self):
-        """Apply ``config['experiment']['seed']`` to all RNGs. Safe to
-        call on resume — the checkpoint will overwrite RNG state in
-        ``_resume_checkpoint``."""
         seed = self.config.get("experiment", {}).get("seed")
         if seed is None:
             return
@@ -431,7 +368,6 @@ class BaseTrainer(ABC):
             torch.cuda.manual_seed_all(seed)
 
     def _get_augmentation_config(self) -> Dict:
-        """Extract spec-augmentation configuration."""
         aug = self.config.get("augmentation", {})
         return {
             "enabled": aug.get("enabled", True),
@@ -443,26 +379,64 @@ class BaseTrainer(ABC):
         }
 
     def _setup_optimizer(self):
-        """Create AdamW from config."""
+        """Create AdamW with parameter groups split by decay policy.
+
+        LayerNorm weights, all biases, and any parameter with
+        ``dim() <= 1`` are placed in a no-decay group. Everything else
+        uses ``training.weight_decay``. Standard transformer practice —
+        prevents LN γ collapse under strong L2.
+        """
+        weight_decay = float(
+            self.config["training"].get("weight_decay", self._weight_decay_default)
+        )
+
+        decay_params: List[nn.Parameter] = []
+        no_decay_params: List[nn.Parameter] = []
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if param.dim() <= 1 or "norm" in name.lower():
+                no_decay_params.append(param)
+            else:
+                decay_params.append(param)
+
+        if not decay_params and not no_decay_params:
+            raise RuntimeError(
+                "Model has no trainable parameters; cannot build optimizer."
+            )
+
+        param_groups = []
+        if decay_params:
+            param_groups.append({"params": decay_params, "weight_decay": weight_decay})
+        if no_decay_params:
+            param_groups.append({"params": no_decay_params, "weight_decay": 0.0})
+
         self.optimizer = optim.AdamW(
-            self.model.parameters(),
+            param_groups,
             lr=self.config["training"]["learning_rate"],
-            weight_decay=self.config["training"].get(
-                "weight_decay", self._weight_decay_default
-            ),
+        )
+
+        n_decay = sum(p.numel() for p in decay_params)
+        n_no_decay = sum(p.numel() for p in no_decay_params)
+        print(
+            f"    Optimizer: AdamW | "
+            f"decay: {len(decay_params)} tensors ({n_decay:,} params) "
+            f"@ wd={weight_decay} | "
+            f"no_decay: {len(no_decay_params)} tensors "
+            f"({n_no_decay:,} params)"
         )
 
     def _setup_scheduler(self):
         """Create LR scheduler from config.
 
-        Required ``config['training']`` keys:
-            epochs          – positive int
-            warmup_epochs   – non-negative number (int or float, in epochs).
-                              Missing key raises ``KeyError``: a config
-                              carrying only the old ``warmup_steps`` key
-                              must fail loudly, not silently default to 0.
-            scheduler_type  – optional, default "cosine"
-            min_lr          – optional, default 1e-6
+        Required keys:
+            training.epochs          – positive int (loop horizon)
+            training.warmup_epochs   – non-negative number (int or float)
+            training.scheduler_type  – optional, default "cosine"
+            training.min_lr          – optional, default 1e-6
+            training.t_max           – optional; scheduler horizon in
+                                       epochs. ``None`` → uses
+                                       ``training.epochs``.
         """
         epochs = self.config["training"]["epochs"]
         if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs <= 0:
@@ -472,17 +446,31 @@ class BaseTrainer(ABC):
         if steps_per_epoch <= 0:
             raise ValueError("Training DataLoader must contain at least one batch")
 
-        total_steps = steps_per_epoch * epochs
+        # ── t_max: scheduler horizon ───────────────────────────────────
+        t_max_cfg = self.config["training"].get("t_max")
+        if t_max_cfg is None:
+            t_max_epochs = epochs
+        else:
+            if (
+                isinstance(t_max_cfg, bool)
+                or not isinstance(t_max_cfg, int)
+                or t_max_cfg <= 0
+            ):
+                raise ValueError(
+                    f"training.t_max must be a positive int or null; "
+                    f"got {t_max_cfg!r}"
+                )
+            t_max_epochs = t_max_cfg
 
-        # Required key — no default. A config carrying only the old
-        # ``warmup_steps`` key (which we deleted) must fail loudly here,
-        # not silently run with warmup_epochs=0.
+        total_steps = steps_per_epoch * t_max_epochs
+
+        # ── warmup ─────────────────────────────────────────────────────
         warmup_epochs = self.config["training"]["warmup_epochs"]
         if isinstance(warmup_epochs, bool) or not isinstance(
             warmup_epochs, (int, float)
         ):
             raise ValueError(
-                f"training.warmup_epochs must be a number, got {warmup_epochs!r}"
+                f"training.warmup_epochs must be a number; got {warmup_epochs!r}"
             )
         if warmup_epochs < 0:
             raise ValueError("training.warmup_epochs must be >= 0")
@@ -517,22 +505,29 @@ class BaseTrainer(ABC):
         )
         self._scheduler_step_freq = get_scheduler_step_frequency(scheduler_type)
 
+        # ── horizon guards ─────────────────────────────────────────────
+        # Prevent stepping past the schedule end. Without this, cosine
+        # would oscillate back up when training continues past t_max.
+        self._scheduler_t_max_epochs = t_max_epochs
+        self._scheduler_max_batch_steps = total_steps
+        self._scheduler_max_epoch_steps = t_max_epochs
+        self._scheduler_batch_step_count = 0
+        self._scheduler_epoch_step_count = 0
+
+        if t_max_epochs == epochs:
+            t_max_str = f"t_max={t_max_epochs} (=epochs)"
+        else:
+            t_max_str = (
+                f"t_max={t_max_epochs} (epochs={epochs}, "
+                f"LR holds at min_lr afterwards)"
+            )
         print(
-            f"    Scheduler: {scheduler_type} | "
+            f"    Scheduler: {scheduler_type} | {t_max_str} | "
             f"Warmup: {warmup_steps} steps (from {warmup_source}) | "
             f"Total: {total_steps} steps"
         )
 
     def _resume_checkpoint(self) -> int:
-        """Resume from ``checkpoint_last.pth`` if present. Returns the
-        index of the first epoch to run (0 when no checkpoint found).
-
-        Side effects:
-            - loads model / optimizer / scheduler / precision / callback
-              state and RNG state from the checkpoint
-            - restores ``trainer_state`` and best-metric tracking
-            - increments ``trainer_state['attempt']``
-        """
         path = self.run_dir / "checkpoint_last.pth"
         if not path.exists():
             return 0
@@ -540,29 +535,24 @@ class BaseTrainer(ABC):
         print(f"    ↻ Resuming from {path.name}")
         ckpt = torch.load(path, map_location=self.device, weights_only=False)
 
-        # ── git provenance check ──────────────────────────────────────
         ckpt_git = ckpt.get("git_commit")
         curr_git = getattr(self, "git_hash", None)
         if ckpt_git and curr_git and ckpt_git != curr_git:
             logger.warning(
                 "Git hash mismatch on resume: checkpoint=%s current=%s. "
-                "Resuming across code changes can cause: "
-                "1) model architecture mismatch (missing/unexpected keys in state_dict), "
-                "2) optimizer/scheduler state incompatible with new param groups, "
-                "3) changed training logic / loss / augmentations leading to "
-                "non-reproducible metrics, "
-                "4) callback state (e.g. best_score) misaligned with new monitor. "
-                "Consider starting a fresh run if you changed model or training code.",
+                "Resuming across code changes can cause architecture "
+                "mismatches, optimizer/scheduler incompatibility, and "
+                "non-reproducible metrics. Start fresh if you changed "
+                "model or training code.",
                 ckpt_git[:8],
                 curr_git[:8],
             )
         elif ckpt_git is None and curr_git is not None:
             logger.warning(
-                "Checkpoint has no git_commit (old checkpoint), current git=%s. "
+                "Checkpoint has no git_commit; current git=%s. "
                 "Cannot verify code compatibility on resume.",
                 curr_git[:8],
             )
-        # ── end git check ─────────────────────────────────────────────
 
         self.model.load_state_dict(ckpt["model_state_dict"])
         self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -573,7 +563,6 @@ class BaseTrainer(ABC):
         if "callbacks_state_dict" in ckpt:
             self.cb_runner.load_state_dict(ckpt["callbacks_state_dict"])
 
-        # ── RNG states for exact reproducibility ────────────────────────
         if "torch_rng_state" in ckpt:
             torch.set_rng_state(ckpt["torch_rng_state"])
         if ckpt.get("cuda_rng_state") and torch.cuda.is_available():
@@ -583,20 +572,14 @@ class BaseTrainer(ABC):
         if ckpt.get("python_rng_state") is not None:
             random.setstate(ckpt["python_rng_state"])
 
-        # ── Trainer state (best metric / epoch / attempt / run_id) ──────
         if "trainer_state" in ckpt:
             self.trainer_state.update(ckpt["trainer_state"])
-            # Restore None-aware
             self.best_metric_value = self.trainer_state.get("best_metric")
             self.best_epoch = self.trainer_state.get("best_epoch")
             self._has_best = (
                 self.best_metric_value is not None and self.best_epoch is not None
             )
 
-        # Increment attempt counter — this is the number of successful
-        # resumptions from a persisted checkpoint. Attempts that crash
-        # before the first checkpoint write after resume don't count,
-        # which matches "resume attempts from this state".
         self.trainer_state["attempt"] = self.trainer_state.get("attempt", 0) + 1
 
         resume_epoch = ckpt["epoch"]
@@ -618,26 +601,23 @@ class BaseTrainer(ABC):
             max_norm=grad_clip if grad_clip is not None else float("inf"),
         ).item()
 
-        # step() folds in scaler.update() and reports whether the
-        # optimizer actually stepped (False on FP16 non-finite grads).
         stepped = self.precision.step(self.optimizer)
 
-        # Only advance a batch-level scheduler on an applied step —
-        # otherwise the LR schedule drifts ahead of the optimizer.
         if stepped and self.scheduler and self._scheduler_step_freq == "batch":
-            self.scheduler.step()
+            # Guard: do not step past the scheduler horizon.
+            if (
+                self._scheduler_max_batch_steps <= 0
+                or self._scheduler_batch_step_count < self._scheduler_max_batch_steps
+            ):
+                self.scheduler.step()
+                self._scheduler_batch_step_count += 1
 
         return grad_norm
 
     def _update_best(self, val_metrics: Dict[str, float], epoch: int) -> bool:
-        """Update best-metric tracking. Writes both the generic
-        ``best_metric`` key and the monitor-specific key (e.g.
-        ``best_val_acc``) into ``trainer_state`` for backward compatibility
-        with callbacks and external tools. Returns True if improved."""
         current = val_metrics.get(self.best_monitor)
         if current is None:
             return False
-        # Guard against non-finite monitor
         try:
             c = float(current)
             if not np.isfinite(c):
@@ -645,7 +625,6 @@ class BaseTrainer(ABC):
         except (TypeError, ValueError):
             return False
 
-        # First real improvement - assign unconditionally
         if not self._has_best:
             improved = True
         else:
@@ -666,6 +645,7 @@ class BaseTrainer(ABC):
         """Epoch-level scheduler step (if configured)."""
         if not self.scheduler or self._scheduler_step_freq != "epoch":
             return
+
         if isinstance(self.scheduler, optim.lr_scheduler.ReduceLROnPlateau):
             monitor = self.best_monitor
             monitor_val = val_metrics.get(monitor)
@@ -686,7 +666,8 @@ class BaseTrainer(ABC):
                     return
             except (TypeError, ValueError) as e:
                 logger.warning(
-                    "ReduceLROnPlateau: monitor %r conversion failed (%s=%r); skipping step",
+                    "ReduceLROnPlateau: monitor %r conversion failed "
+                    "(%s=%r); skipping step",
                     monitor,
                     type(e).__name__,
                     monitor_val,
@@ -694,7 +675,14 @@ class BaseTrainer(ABC):
                 return
             self.scheduler.step(v)
         else:
+            # Fixed-horizon schedulers: guard against stepping past t_max.
+            if (
+                self._scheduler_max_epoch_steps > 0
+                and self._scheduler_epoch_step_count >= self._scheduler_max_epoch_steps
+            ):
+                return
             self.scheduler.step()
+            self._scheduler_epoch_step_count += 1
 
     def _build_logs(
         self,
@@ -704,15 +692,10 @@ class BaseTrainer(ABC):
         epoch_duration: float,
         learning_rate_this_epoch: float,
     ) -> Dict[str, Any]:
-        """Merge subclass metrics with common metadata + the epoch-meta
-        contract. Authoritative fields are written LAST so they cannot
-        be overwritten by metrics."""
-        # 1. Start with metrics (may contain train_loss etc)
         logs: Dict[str, Any] = {}
         logs.update(train_metrics)
         logs.update(val_metrics)
 
-        # 2. Authoritative metadata - wins over metrics
         logs.update(
             {
                 "epoch": epoch + 1,
@@ -727,7 +710,6 @@ class BaseTrainer(ABC):
             }
         )
 
-        # Auto-compute throughput
         train_total = train_metrics.get("train_total", 0)
         if train_total > 0:
             logs["samples_per_sec"] = train_total / max(epoch_duration, 1e-9)
