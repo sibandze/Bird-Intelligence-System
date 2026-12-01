@@ -1,47 +1,141 @@
 # src/data/run_pipeline.py
+"""Data preparation: download audio, preprocess spectrograms, write metadata.
+
+This script is a batch step, not an experiment step. It:
+
+  1. Reads the source metadata CSV.
+  2. Canonicalizes raw species labels to ``Genus species`` binomials
+     (writes them to ``data.label_column``, e.g. ``canonical_species``).
+  3. Downloads any missing audio into ``data.raw_audio_dir``.
+  4. Preprocesses any missing spectrograms into ``data.processed_npy_dir``.
+  5. Writes ONE metadata CSV per (sr, n_fft, hop_length, n_mels) signature,
+     containing every row from the source that has the required fields.
+
+It does NOT filter by class, min-sample count, or split. Those decisions
+belong to ``experiments/experiment_runner.py::load_data`` because they
+change per experiment while this script runs rarely.
+
+Rerun this script when:
+  - New recordings are added to the source CSV.
+  - The audio config changes (sr, n_fft, hop_length, n_mels).
+  - The source CSV schema changes (new columns to preserve).
+
+Do NOT rerun it to change ``full_dataset``, ``num_classes``,
+``num_samples_per_class``, ``min_samples_per_species``, ``window.stride``,
+or anything else experiment-scoped — those are consumed downstream.
+"""
 
 import os
 import time
+import warnings
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
 from .download import download_audio
 from .process_audio import preprocess_and_save
+from .canonical_species import canonical_species
+
+# Required in the source CSV; abort if any are missing.
+_REQUIRED_SOURCE_COLUMNS = ("common_name", "Download_link", "xc_id")
+
+# Optional — preserved in the output CSV if present. These are needed by
+# downstream split-by-individual logic; if a source CSV doesn't have
+# them, split-by-individual will fall back to per-recording split with
+# a warning.
+_OPTIONAL_SOURCE_COLUMNS = (
+    "recordist",
+    "date",
+    "location",
+    "country",
+    "latitude",
+    "longitude",
+)
 
 
 def get_spectrogram_frames(npy_path: str) -> int:
-    """
-    Get total number of time frames from a saved spectrogram.
-
-    Loads only the shape from the .npy file header without loading
-    the full array into memory when using mmap_mode='r'.
-
-    Args:
-        npy_path: Path to .npy spectrogram file
-
-    Returns:
-        Total number of time frames (T dimension)
-    """
+    """Read T dimension from a saved spectrogram via mmap (no full load)."""
     try:
-        # Memory-map the file to read shape without loading full array
         mel = np.load(npy_path, mmap_mode="r")
-        return mel.shape[1]  # T dimension: [n_mels, T]
+        return mel.shape[1]  # [n_mels, T]
     except Exception:
         return 0
 
 
-def run_data_pipeline(config, use_full_dataset: bool = False):
+def _metadata_csv_path(config, data_cfg, audio_cfg) -> Path:
+    """Output metadata CSV path keyed by the audio-config signature.
+
+    The filename contains the same ``sr{n}_nfft{n}_hop{n}_nmel{n}``
+    signature that ``resolve_metadata_csv_path`` matches against, so
+    downstream lookups work unchanged.
+    """
+    return Path(data_cfg["metadata_dir"]) / (
+        f"metadata_sr{audio_cfg['sr']}_nfft{audio_cfg['n_fft']}"
+        f"_hop{audio_cfg['hop_length']}_nmel{audio_cfg['n_mels']}.csv"
+    )
+
+
+def _warn_on_stale_csvs(output_path: Path, signature: str) -> None:
+    """Warn if another metadata CSV shares the audio signature.
+
+    ``resolve_metadata_csv_path`` raises on multiple matches, so surfacing
+    the conflict here avoids a confusing error at the next step.
+    """
+    sig_lower = signature.lower()
+    stale = [
+        p
+        for p in output_path.parent.glob("*.csv")
+        if sig_lower in p.stem.lower() and p.name != output_path.name
+    ]
+    if stale:
+        warnings.warn(
+            f"Stale metadata CSVs with the same audio signature exist in "
+            f"{output_path.parent}:\n"
+            + "\n".join(f"  {p.name}" for p in stale)
+            + "\nresolve_metadata_csv_path() will refuse to pick one. "
+            "Delete the unused file(s).",
+            stacklevel=2,
+        )
+
+
+def run_data_pipeline(config):
+    """Download + preprocess + canonicalize + write metadata CSV.
+
+    Args:
+        config: Fully resolved config from
+            ``src.utils.configs.load_and_resolve_config``.
+
+    Required config keys:
+        data.data_csv, data.raw_audio_dir, data.processed_npy_dir,
+        data.metadata_dir, data.raw_label_column, data.label_column,
+        data.canonicalize_species,
+        audio.sr, audio.n_fft, audio.hop_length, audio.n_mels
+
+    Output CSV columns:
+        common_name, <raw_label_column>, <label_column>, Download_link,
+        xc_id, rc_id, spectrogram_filename, local_spectrogram_path,
+        total_frames, and any of recordist/date/location/country/
+        latitude/longitude that exist in the source CSV.
+    """
     start_time = time.time()
     data_cfg = config["data"]
     audio_cfg = config["audio"]
 
     RAW_AUDIO_DIR = Path(data_cfg["raw_audio_dir"])
     PROCESSED_NPY_DIR = Path(data_cfg["processed_npy_dir"])
-    num_classes = data_cfg.get("num_classes")
-    num_samples_per_class = data_cfg.get("num_samples_per_class")
-    segment_size = audio_cfg["segment_size"]
+
+    raw_label_col = data_cfg["raw_label_column"]
+    label_col = data_cfg["label_column"]
+    canonicalize = data_cfg["canonicalize_species"]
+
+    if raw_label_col == label_col:
+        raise ValueError(
+            f"data.raw_label_column == data.label_column ({label_col!r}). "
+            f"Set them to distinct columns (e.g. 'scientific_name' and "
+            f"'canonical_species') so the raw annotation is preserved."
+        )
 
     os.makedirs(RAW_AUDIO_DIR, exist_ok=True)
     os.makedirs(PROCESSED_NPY_DIR, exist_ok=True)
@@ -50,75 +144,63 @@ def run_data_pipeline(config, use_full_dataset: bool = False):
     print("Starting Data Pipeline")
     print("==================================================")
 
+    # ── Load source metadata ────────────────────────────────────────
     print("\nLoading metadata...")
-    df = pd.read_csv(data_cfg["data_csv"])
+    src_df = pd.read_csv(data_cfg["data_csv"])
 
-    df = df[["common_name", "scientific_name", "Download_link", "xc_id"]].copy()
-    df = df.dropna(subset=["Download_link", "xc_id", "scientific_name"]).reset_index(
-        drop=True
+    missing_required = [c for c in _REQUIRED_SOURCE_COLUMNS if c not in src_df.columns]
+    if raw_label_col not in src_df.columns:
+        missing_required.append(raw_label_col)
+    if missing_required:
+        raise KeyError(
+            f"Source metadata CSV ({data_cfg['data_csv']}) is missing "
+            f"required columns: {missing_required}. "
+            f"Check data.raw_label_column and the CSV schema."
+        )
+
+    optional_present = [c for c in _OPTIONAL_SOURCE_COLUMNS if c in src_df.columns]
+    keep_cols = list(_REQUIRED_SOURCE_COLUMNS) + [raw_label_col] + optional_present
+
+    n_before = len(src_df)
+    df = (
+        src_df[keep_cols]
+        .dropna(subset=["Download_link", "xc_id", raw_label_col])
+        .reset_index(drop=True)
+    )
+    n_dropped_na = n_before - len(df)
+    print(
+        f"✓ Loaded {n_before:,} rows "
+        f"(dropped {n_dropped_na:,} with missing required fields)"
     )
 
-    # Check config or argument override for full dataset mode
-    if use_full_dataset or data_cfg.get("use_full_dataset", False):
-        print("🌐 Mode: Full Dataset (No balancing/class filtering)")
-        df_target = df.copy()
+    # ── Canonicalize (once) ─────────────────────────────────────────
+    if canonicalize:
+        df[label_col] = df[raw_label_col].apply(canonical_species)
+        n_raw = df[raw_label_col].nunique()
+        n_canon = df[label_col].nunique()
+        print(
+            f"✓ Canonicalized {raw_label_col} -> {label_col}: "
+            f"{n_raw} raw labels -> {n_canon} species"
+        )
     else:
+        df[label_col] = df[raw_label_col]
         print(
-            f"⚖️ Mode: Balanced Dataset (Top {num_classes} classes, {num_samples_per_class} samples/class)"
-        )
-        top_classes = (
-            df["scientific_name"].value_counts().head(num_classes).index.tolist()
+            f"ℹ️  canonicalize_species=false; {label_col} mirrors "
+            f"{raw_label_col} ({df[label_col].nunique()} labels)"
         )
 
-        # Print a table of the top species and their total recording counts
-        print(f"\nTop {num_classes} Species by Recording Count (source metadata):")
-        print("-" * 80)
-        print(
-            f"{'Rank':<5} {'Common Name':<30} {'Scientific Name':<30} {'Recordings':>10}"
-        )
-        print("-" * 80)
+    total_rows = len(df)
+    print(f"\nRows to download/preprocess: {total_rows:,}")
 
-        top_counts = df["scientific_name"].value_counts().head(num_classes)
-        for rank, (sci_name, count) in enumerate(top_counts.items(), start=1):
-            # Get the first common name associated with this scientific name
-            common_name = df.loc[df["scientific_name"] == sci_name, "common_name"].iloc[
-                0
-            ]
-            print(f"{rank:<5} {common_name:<30} {sci_name:<30} {count:>10,}")
-
-        print("-" * 80)
-
-        df_target = pd.DataFrame()
-        for sci_name in top_classes:
-            class_samples = df[df["scientific_name"] == sci_name].head(
-                num_samples_per_class
-            )
-            df_target = pd.concat([df_target, class_samples])
-
-    df_target = df_target.reset_index(drop=True)
-
-    # Map class IDs dynamically
-    unique_sci = df_target["scientific_name"].unique()
-    sci_to_id = {name: i for i, name in enumerate(unique_sci)}
-    df_target["scientific_name_id"] = df_target["scientific_name"].map(sci_to_id)
-
-    total_requested = len(df_target)
-
-    print("\nMetadata summary")
-    print("----------------")
-    print(f"Total rows in source : {len(df):,}")
-    print(f"Selected classes     : {len(unique_sci):,}")
-    print(f"Target total samples : {total_requested:,}")
-
+    # ── Download + preprocess each row ─────────────────────────────
     processed_rows = []
     processed_count = 0
     skipped_count = 0
     failed_count = 0
 
-    print("\nDownloading and preprocessing audio...")
     pbar = tqdm(
-        df_target.iterrows(),
-        total=total_requested,
+        df.iterrows(),
+        total=total_rows,
         desc="Processing audio",
         unit="file",
     )
@@ -132,83 +214,64 @@ def run_data_pipeline(config, use_full_dataset: bool = False):
             f"{rc_id}_sr{audio_cfg['sr']}_nfft{audio_cfg['n_fft']}"
             f"_hop{audio_cfg['hop_length']}_nmel{audio_cfg['n_mels']}.npy"
         )
-
         local_audio_path = RAW_AUDIO_DIR / audio_filename
         local_npy_path = PROCESSED_NPY_DIR / npy_filename
 
-        # Step A: Spectrogram cached check
+        # ── A) Cached spectrogram? ────────────────────────────────
         if local_npy_path.exists():
-            # Get total frames from cached spectrogram
             total_frames = get_spectrogram_frames(str(local_npy_path))
-
             if total_frames > 0:
                 row_dict = row.to_dict()
                 row_dict["rc_id"] = rc_id
-                row_dict["scientific_name_id"] = sci_to_id[row["scientific_name"]]
                 row_dict["spectrogram_filename"] = npy_filename
                 row_dict["local_spectrogram_path"] = str(local_npy_path)
-                row_dict["total_frames"] = total_frames  # Store frame count
+                row_dict["total_frames"] = total_frames
                 processed_rows.append(row_dict)
-
                 skipped_count += 1
                 pbar.set_postfix(
-                    proc=processed_count, skip=skipped_count, fail=failed_count
+                    proc=processed_count,
+                    skip=skipped_count,
+                    fail=failed_count,
                 )
                 continue
-            else:
-                tqdm.write(
-                    f"⚠️ Corrupted cached spectrogram for {rc_id}, reprocessing..."
-                )
-                # Fall through to reprocess
-                pass
+            tqdm.write(
+                f"⚠️ Corrupted cached spectrogram for {rc_id}, " f"reprocessing..."
+            )
+            # Fall through to re-download / re-preprocess
 
-        # Step B: Download audio if missing
+        # ── B) Download audio if missing ──────────────────────────
         if not local_audio_path.exists():
-            downloaded_file = download_audio(
+            downloaded = download_audio(
                 url, audio_filename, output_dir=str(RAW_AUDIO_DIR)
             )
-            if not downloaded_file:
+            if not downloaded:
                 tqdm.write(f"⚠️ Failed downloading {rc_id}")
                 failed_count += 1
                 pbar.set_postfix(
-                    proc=processed_count, skip=skipped_count, fail=failed_count
+                    proc=processed_count,
+                    skip=skipped_count,
+                    fail=failed_count,
                 )
                 continue
 
-        # Step C: Preprocess audio to NPY spectrogram
-        # Only run if we didn't already process from cache
-        if not local_npy_path.exists():
-            success = preprocess_and_save(
-                str(local_audio_path),
-                str(local_npy_path),
-                sr=audio_cfg["sr"],
-                n_fft=audio_cfg["n_fft"],
-                hop_length=audio_cfg["hop_length"],
-                n_mels=audio_cfg["n_mels"],
-            )
-        else:
-            # Re-process if previous cache was corrupted
-            success = preprocess_and_save(
-                str(local_audio_path),
-                str(local_npy_path),
-                sr=audio_cfg["sr"],
-                n_fft=audio_cfg["n_fft"],
-                hop_length=audio_cfg["hop_length"],
-                n_mels=audio_cfg["n_mels"],
-            )
+        # ── C) Preprocess to .npy ─────────────────────────────────
+        success = preprocess_and_save(
+            str(local_audio_path),
+            str(local_npy_path),
+            sr=audio_cfg["sr"],
+            n_fft=audio_cfg["n_fft"],
+            hop_length=audio_cfg["hop_length"],
+            n_mels=audio_cfg["n_mels"],
+        )
 
         if success:
-            # Get total frames from newly created spectrogram
             total_frames = get_spectrogram_frames(str(local_npy_path))
-
             row_dict = row.to_dict()
-            row_dict["scientific_name_id"] = sci_to_id[row["scientific_name"]]
+            row_dict["rc_id"] = rc_id
             row_dict["spectrogram_filename"] = npy_filename
             row_dict["local_spectrogram_path"] = str(local_npy_path)
-            row_dict["total_frames"] = total_frames  # Store frame count
-            row_dict["rc_id"] = rc_id
+            row_dict["total_frames"] = total_frames
             processed_rows.append(row_dict)
-
             processed_count += 1
         else:
             tqdm.write(f"⚠️ Could not create spectrogram for {rc_id}")
@@ -216,77 +279,53 @@ def run_data_pipeline(config, use_full_dataset: bool = False):
 
         pbar.set_postfix(proc=processed_count, skip=skipped_count, fail=failed_count)
 
-    # Add summary statistics to final DataFrame
-    if processed_rows:
-        # Output aligned metadata CSV
-        tag = (
-            "full"
-            if (use_full_dataset or data_cfg.get("use_full_dataset", False))
-            else "balanced"
-        )
-        output_metadata_csv = Path(data_cfg["metadata_dir"]) / (
-            f"metadata_{tag}_sr{audio_cfg['sr']}_nfft{audio_cfg['n_fft']}"
-            f"_hop{audio_cfg['hop_length']}_nmel{audio_cfg['n_mels']}.csv"
-        )
-
-        os.makedirs(output_metadata_csv.parent, exist_ok=True)
-        final_df = pd.DataFrame(processed_rows)
-
-        # Add derived column: number of valid windows per recording
-        # This is useful for the sliding window strategy
-        window_stride = config.get("window", {}).get(
-            "stride", audio_cfg.get("window_stride", 256)
-        )
-
-        def calculate_num_windows(
-            total_frames: int, segment_size: int, stride: int
-        ) -> int:
-            """Match SlidingWindowStrategy._build_starts including forced tail."""
-            if total_frames <= segment_size:
-                return 1
-            max_start = total_frames - segment_size
-            # Number of windows from range(0, max_start+1, stride)
-            base = (max_start // stride) + 1
-            # Add the forced tail window if max_start is not a multiple of stride
-            if max_start % stride != 0:
-                base += 1
-            return base
-
-        final_df["num_windows"] = final_df["total_frames"].apply(
-            lambda frames: calculate_num_windows(frames, segment_size, window_stride)
-        )
-
-        final_df.to_csv(output_metadata_csv, index=False)
-
-        elapsed_time = time.time() - start_time
-        mins, secs = divmod(int(elapsed_time), 60)
-        hrs, mins = divmod(mins, 60)
-        time_str = f"{hrs}h {mins}m {secs}s" if hrs > 0 else f"{mins}m {secs}s"
-
-        # Calculate frame statistics
-        mean_frames = final_df["total_frames"].mean()
-        min_frames = final_df["total_frames"].min()
-        max_frames = final_df["total_frames"].max()
-
-        print("\n==================================================")
-        print("Pipeline Complete")
-        print("==================================================")
-        print(f"Dataset mode         : {tag.upper()}")
-        print(f"Classes              : {len(unique_sci):,}")
-        print(f"Requested samples    : {total_requested:,}")
-        print(f"Processed            : {processed_count:,}")
-        print(f"Skipped (cached)     : {skipped_count:,}")
-        print(f"Failed               : {failed_count:,}")
-        print(f"Total retained       : {len(final_df):,}")
-        print(f"\nFrame statistics:")
-        print(f"  Mean frames        : {mean_frames:.1f}")
-        print(f"  Min frames         : {min_frames}")
-        print(f"  Max frames         : {max_frames}")
-        print(f"  Segment size       : {segment_size}")
-        print(f"  Mean windows       : {final_df['num_windows'].mean():.1f}")
-        print(f"\nMetadata CSV         : {output_metadata_csv.name}")
-        print(f"Raw audio retained   : {RAW_AUDIO_DIR}")
-        print(f"Elapsed time         : {time_str}")
-        print("==================================================\n")
-    else:
+    # ── Write output CSV ───────────────────────────────────────────
+    if not processed_rows:
         print("\n⚠️ No samples were successfully processed!")
+        return
+
+    output_metadata_csv = _metadata_csv_path(config, data_cfg, audio_cfg)
+    output_metadata_csv.parent.mkdir(parents=True, exist_ok=True)
+
+    signature = (
+        f"sr{audio_cfg['sr']}_nfft{audio_cfg['n_fft']}"
+        f"_hop{audio_cfg['hop_length']}_nmel{audio_cfg['n_mels']}"
+    )
+    _warn_on_stale_csvs(output_metadata_csv, signature)
+
+    final_df = pd.DataFrame(processed_rows)
+    final_df.to_csv(output_metadata_csv, index=False)
+
+    # ── Summary ────────────────────────────────────────────────────
+    elapsed_time = time.time() - start_time
+    mins, secs = divmod(int(elapsed_time), 60)
+    hrs, mins = divmod(mins, 60)
+    time_str = f"{hrs}h {mins}m {secs}s" if hrs > 0 else f"{mins}m {secs}s"
+
+    mean_frames = final_df["total_frames"].mean()
+    min_frames = int(final_df["total_frames"].min())
+    max_frames = int(final_df["total_frames"].max())
+
+    print("\n==================================================")
+    print("Pipeline Complete")
+    print("==================================================")
+    print(f"Species in output    : {final_df[label_col].nunique():,}")
+    print(f"Requested rows       : {total_rows:,}")
+    print(f"Processed            : {processed_count:,}")
+    print(f"Skipped (cached)     : {skipped_count:,}")
+    print(f"Failed               : {failed_count:,}")
+    print(f"Total retained       : {len(final_df):,}")
+    print(f"\nFrame statistics:")
+    print(f"  Mean frames        : {mean_frames:.1f}")
+    print(f"  Min frames         : {min_frames}")
+    print(f"  Max frames         : {max_frames}")
+    print(f"\nMetadata CSV         : {output_metadata_csv.name}")
+    print(f"Raw audio retained   : {RAW_AUDIO_DIR}")
+    print(f"Elapsed time         : {time_str}")
+    print("==================================================")
+    print(
+        "\nNote: no class filtering or balancing was applied. "
+        "Use data.min_samples_per_species / data.num_classes / "
+        "data.num_samples_per_class in experiment_runner to curate."
+    )
+    print("==================================================\n")
