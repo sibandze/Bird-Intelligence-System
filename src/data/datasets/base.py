@@ -30,8 +30,8 @@ class BaseSpectrogramDataset(Dataset):
         segment_size: int,
         min_db: float,
         max_db: float,
+        window_config: dict,  # ← required now
         train: bool = True,
-        window_config: dict = None,
     ):
         self.df = df.reset_index(drop=True)
         self.segment_size = segment_size
