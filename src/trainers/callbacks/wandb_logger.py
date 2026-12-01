@@ -165,11 +165,12 @@ class WandBLoggerCallback(Callback):
             return
 
         try:
+
             state = getattr(trainer, "trainer_state", {})
             monitor = getattr(trainer, "best_monitor", None)
             best_value = state.get("best_metric")
 
-            if monitor == "val_acc":
+            if monitor and monitor.startswith("val_acc"):
                 self._wandb_run.summary["best_val_acc"] = best_value
             elif monitor == "val_loss":
                 self._wandb_run.summary["best_val_loss"] = best_value
