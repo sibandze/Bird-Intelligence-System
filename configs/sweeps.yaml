@@ -1,0 +1,214 @@
+# configs/sweeps.yaml
+# =============================================================================
+# Hyperparameter sweep definitions
+# =============================================================================
+# Loaded by experiments/sweep_configs.py into HyperparameterSweep objects.
+#
+# Structure:
+#   sweeps:  name -> { description, params }
+#   suites:  name -> [sweep_name, ...]
+#
+# Each sweep produces the Cartesian product of its params. Each suite
+# runs the union of the sweeps it lists. Suites may overlap; a sweep is
+# defined once and referenced from many suites.
+#
+# ⚠️  NUMERIC FORMATTING GOTCHA:
+#   PyYAML (YAML 1.1) parses bare scientific notation like `1e-4` as a
+#   STRING, not a float. Always write floats in exponential form with a
+#   decimal point in the mantissa:
+#
+#       ✅  1.0e-4      3.0e-4      5.0e-4      1.0e-6
+#       ❌  1e-4        3e-4        5e-4        1e-6
+#
+#   The loader warns loudly if it sees a string that looks like bare
+#   scientific notation, so this footgun surfaces at load time rather
+#   than as a downstream type error.
+# =============================================================================
+
+sweeps:
+
+  # ── Supervised baseline sweeps ────────────────────────────────────────
+  baseline_lr_sweep:
+    description: "Sweep learning rates for the supervised baseline"
+    params:
+      training.learning_rate: [3.0e-4, 5.0e-4, 1.0e-3]
+
+  baseline_batch_sweep:
+    description: "Sweep supervised training batch sizes"
+    params:
+      training.batch_size: [16, 32, 64]
+
+  baseline_arch_sweep:
+    description: "Joint sweep over supervised Transformer architecture"
+    params:
+      model.embed_dim: [128, 256, 512]
+      model.num_layers: [3, 6, 12]
+      model.heads: [4, 8, 16]
+
+  baseline_dropout_sweep:
+    description: "Sweep model dropout rates"
+    params:
+      model.dropout: [0.0, 0.1, 0.2, 0.3]
+
+  # ── Supervised augmentation sweeps (one param per sweep) ──────────────
+  baseline_augmentation_prob:
+    description: "Sweep SpecAugment application probability"
+    params:
+      augmentation.prob: [0.0, 0.3, 0.5, 0.7]
+
+  baseline_freq_mask:
+    description: "Sweep SpecAugment frequency masking strength"
+    params:
+      augmentation.freq_mask_param: [3, 6, 10]
+
+  baseline_time_mask:
+    description: "Sweep SpecAugment time masking strength"
+    params:
+      augmentation.time_mask_param: [5, 10, 20]
+
+  # ── Targeted supervised sweeps ────────────────────────────────────────
+  focused_lr_weight_decay:
+    description: "Jointly fine-tune learning rate and AdamW weight decay"
+    params:
+      training.learning_rate: [1.0e-4, 3.0e-4, 5.0e-4]
+      training.weight_decay: [0.0, 1.0e-5, 1.0e-4]
+
+  scheduler_type:
+    description: "Compare scheduler policies without warmup"
+    params:
+      training.scheduler_type:
+        - constant
+        - cosine
+        - linear_decay
+        - reduce_on_plateau
+        - cosine_warm_restarts
+      training.warmup_epochs: [0]
+
+  warmup_epochs:
+    description: "Ablate warmup duration with cosine scheduling"
+    params:
+      training.scheduler_type: [cosine]
+      training.warmup_epochs: [0, 2, 5, 10]
+
+  scheduler_finetune:
+    description: "Fine-tune cosine scheduler warmup (epochs) and minimum LR"
+    params:
+      training.scheduler_type: [cosine]
+      training.warmup_epochs: [2, 5, 10, 20]
+      training.min_lr: [1.0e-6, 1.0e-5, 1.0e-4]
+
+  mixed_precision_test:
+    description: "Compare mixed precision enabled and disabled"
+    params:
+      training.mixed_precision.enabled: [false, true]
+      training.learning_rate: [1.0e-4, 5.0e-4]
+
+  # ── SSL (SimCLR) sweeps ───────────────────────────────────────────────
+  ssl_lr_sweep:
+    description: "Sweep learning rates for SimCLR pretraining"
+    params:
+      training.learning_rate: [1.0e-4, 3.0e-4, 5.0e-4, 1.0e-3]
+
+  ssl_temperature_sweep:
+    description: "Sweep SimCLR NT-Xent contrastive temperature"
+    params:
+      ssl.temperature: [0.03, 0.05, 0.07, 0.1, 0.2]
+
+  ssl_projection_sweep:
+    description: "Jointly sweep SimCLR projection head dimensions"
+    params:
+      ssl.projection_hidden_dim: [128, 256, 512]
+      ssl.projection_dim: [64, 128, 256]
+
+  ssl_batch_sweep:
+    description: "Sweep batch sizes for SimCLR pretraining"
+    params:
+      training.batch_size: [16, 32, 64, 128]
+
+  ssl_augmentation_prob:
+    description: "Sweep SpecAugment application probability for SSL"
+    params:
+      augmentation.prob: [0.3, 0.5, 0.7, 0.9]
+
+  ssl_freq_mask:
+    description: "Sweep SSL frequency masking strength"
+    params:
+      augmentation.freq_mask_param: [4, 6, 10]
+
+  ssl_time_mask:
+    description: "Sweep SSL time masking strength"
+    params:
+      augmentation.time_mask_param: [5, 10, 20]
+
+  ssl_weight_decay_sweep:
+    description: "Sweep AdamW weight decay for SimCLR pretraining"
+    params:
+      training.weight_decay: [0.0, 1.0e-6, 1.0e-5, 1.0e-4, 1.0e-3]
+
+  ssl_quick_sanity:
+    description: "Minimal configuration to verify the SSL pipeline"
+    params:
+      training.learning_rate: [3.0e-4]
+      training.batch_size: [16]
+      ssl.temperature: [0.07]
+
+
+# =============================================================================
+# Suites
+# -----------------------------------------------------------------------------
+# Each suite is an ordered list of sweep names defined above. Adding a new
+# suite is a YAML-only change; no Python edits needed.
+# =============================================================================
+suites:
+
+  # ── Supervised ────────────────────────────────────────────────────────
+  quick_baseline:
+    - baseline_lr_sweep
+
+  standard_baseline:
+    - baseline_lr_sweep
+    - baseline_batch_sweep
+    - baseline_dropout_sweep
+    - baseline_augmentation_prob
+
+  comprehensive:
+    - baseline_lr_sweep
+    - baseline_batch_sweep
+    - baseline_arch_sweep
+    - baseline_dropout_sweep
+    - baseline_augmentation_prob
+    - baseline_freq_mask
+    - baseline_time_mask
+
+  optimization_focus:
+    - focused_lr_weight_decay
+    - scheduler_type
+    - warmup_epochs
+    - mixed_precision_test
+
+  scheduler_ablation:
+    - scheduler_finetune
+    - scheduler_type
+    - warmup_epochs
+
+  # ── SSL ───────────────────────────────────────────────────────────────
+  ssl_sanity:
+    - ssl_quick_sanity
+
+  ssl_lr:
+    - ssl_lr_sweep
+
+  ssl_standard:
+    - ssl_lr_sweep
+    - ssl_temperature_sweep
+    - ssl_weight_decay_sweep
+
+  ssl_comprehensive:
+    - ssl_lr_sweep
+    - ssl_temperature_sweep
+    - ssl_projection_sweep
+    - ssl_batch_sweep
+    - ssl_augmentation_prob
+    - ssl_freq_mask
+    - ssl_time_mask
+    - ssl_weight_decay_sweep

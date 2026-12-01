@@ -1,0 +1,264 @@
+# configs/default_configs.yaml
+# =============================================================================
+# Bird Intelligence System — Default Configuration
+# =============================================================================
+# Every default value used anywhere in the codebase lives here.
+#
+# Precedence (lowest → highest):
+#   1. This file                              (defaults)
+#   2. configs/config.yaml                    (user overrides)
+#   3. Per-run hyperparams (sweep / CLI / --quick)
+#
+# Do NOT re-declare any of these as inline defaults in:
+#   experiments/experiment_runner.py
+#   pipeline/pipeline_runner.py
+#   src/utils/configs.py
+#   src/data/windowing/factory.py
+#   src/models/supervised_transformer.py
+#   src/data/augmentations/*
+#
+# If you need a different value for a run, override it in configs/config.yaml
+# or pass it as a sweep hyperparameter. Never edit this file at runtime.
+#
+# Fields marked [NEW] are not read by the code yet; they are reserved for
+# the Phase 0–2 fixes and will be wired up as those land. Their defaults
+# preserve current behavior so wiring them is a no-op on existing runs.
+# =============================================================================
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Experiment orchestration
+#   Consumed by: experiments/experiment_runner.py
+# ─────────────────────────────────────────────────────────────────────────────
+experiment:
+  # Default config path when --config is not passed to either runner.
+  #   Replaces: argparse default="configs/config.yaml"
+  default_config_path: "configs/config.yaml"
+
+  # Root directory for all experiment outputs.
+  #   Replaces: argparse default="results"
+  results_dir: "results"
+
+  # Training mode. "auto" infers from sweep name prefix ("ssl_") for
+  # suites, and defaults to "supervised" for single runs.
+  #   Replaces: argparse default="auto"
+  mode: "auto"            # supervised | ssl | auto
+
+  # Immutable base seed for a sweep. Per-run seed = base_seed + index - 1.
+  #   Replaces: argparse default=42
+  base_seed: 42
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Quick-mode overrides
+#   Consumed by: experiments/experiment_runner.py --quick
+# ─────────────────────────────────────────────────────────────────────────────
+quick:
+  # All fields below replace the literals in
+  # _merge_config_with_hyperparams() / load_data().
+  enabled: false
+  epochs: 5
+  patience: 2
+  warmup_epochs: 0
+  max_samples_per_class: 10
+  min_samples_per_class: 1
+  skip_distillation: true
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Data loading
+#   Consumed by: src/data/run_pipeline.py, src/data/datasets/*, src/data/process_audio.py
+# ─────────────────────────────────────────────────────────────────────────────
+data:
+  # ── Paths (resolved to absolute by load_and_resolve_config) ───────────
+  raw_audio_dir: "data/raw_audio"
+  processed_npy_dir: "data/processed_spectrograms"
+  metadata_dir: "data/metadata"
+  data_csv: "data/birds_voices.csv"
+
+  # ── Label taxonomy ────────────────────────────────────────────────────
+  # Read by: run_pipeline (writes <label_column>) AND experiment_runner
+  #          (reads <label_column> from the CSV as-is; no re-canonicalize).
+  raw_label_column: "scientific_name"
+  label_column: "canonical_species"
+
+  # Read by: run_pipeline ONLY. If false, <label_column> mirrors
+  #          <raw_label_column> in the output CSV. If true, writes the
+  #          canonical binomial. Changing this requires a pipeline re-run.
+  canonicalize_species: true
+
+  # ── Curated per experiment ────────────────────────────────────────────
+  # Read by: experiment_runner ONLY. None of these affect the pipeline.
+  min_samples_per_species: 10
+  full_dataset: true
+  num_classes: 10
+  num_samples_per_class: 50
+
+  # ── Split ─────────────────────────────────────────────────────────────
+  split_by_individual: true
+  individual_id_columns: ["recordist", "date", "location"]
+  val_fraction: 0.2
+  test_fraction: 0.0
+
+  # ── Preload metadata ─────────────────────────────────────────────────
+  total_frames_column: "total_frames"
+
+  # ── I/O ──────────────────────────────────────────────────────────────
+  mmap_spectrograms: true
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Audio preprocessing
+#   Consumed by: src/data/run_pipeline.py, src/utils/configs.py
+# ─────────────────────────────────────────────────────────────────────────────
+audio:
+  sr: 32000
+  n_fft: 2048
+  hop_length: 512
+  n_mels: 128
+  segment_seconds: 3
+  min_db: -80.0
+  max_db: 0.0
+
+  # NOTE: segment_size (frames) is DERIVED by load_and_resolve_config:
+  #   frames       = int(segment_seconds * sr / hop_length)
+  #   segment_size = ceil(frames / patch_size) * patch_size
+  # Do not set segment_size here.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Model
+#   Consumed by: src/models/supervised_transformer.py, src/models/encoder.py
+# ─────────────────────────────────────────────────────────────────────────────
+model:
+  embed_dim: 256
+  num_layers: 6
+  heads: 8
+  patch_size: 25
+  forward_expansion: 4
+  dropout: 0.1
+
+  # ── LayerNorm placement ──────────────────────────────────────────────────
+  # [NEW] "pre" = Pre-LN (recommended, GPT-2 style), "post" = Post-LN.
+  # Default "post" preserves current TransformerBlock behavior. Switch to
+  # "pre" in configs/config.yaml when you adopt the Phase-2 fix.
+  norm_type: "post"       # pre | post
+
+  # ── Initialization ───────────────────────────────────────────────────────
+  # [NEW] Linear/LayerNorm init std applied uniformly across encoder + head.
+  # null = current behavior (encoder: PyTorch default; head: 0.02).
+  # Set to 0.02 in configs/config.yaml when you adopt the Phase-2 init fix.
+  init_std: null
+
+  # ── Optional regularizers ────────────────────────────────────────────────
+  # [NEW] Stochastic depth probability (per-block droppath). 0.0 = disabled.
+  stochastic_depth: 0.0
+
+  # ── Pretrained backbone ──────────────────────────────────────────────────
+  # [NEW] Reserved for Phase 4 (AST / BEATs / wav2vec2 fine-tune).
+  use_pretrained_backbone: false
+  pretrained_backbone_name: null   # e.g. "AST", "BEATs", "wav2vec2"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Training
+#   Consumed by: src/trainers/base_trainer.py, src/trainers/supervised*.py
+# ─────────────────────────────────────────────────────────────────────────────
+training:
+  batch_size: 32
+  epochs: 500
+  learning_rate: 0.0001
+  device: "cuda"          # cuda | cpu | mps
+  num_workers: 2
+
+  # ── Regularization ───────────────────────────────────────────────────────
+  weight_decay: 0.01
+  # [NEW] Label smoothing. Default 0.0 = plain CE (current behavior).
+  # Set to 0.1 in configs/config.yaml when adopting the Phase-2 fix.
+  label_smoothing: 0.0
+  gradient_clip: 1.0
+
+  # ── Early stopping ───────────────────────────────────────────────────────
+  patience: 50
+  # [NEW] Metric used for "best" checkpoint + early stopping.
+  # Current code implicitly uses val_acc_recording; making it explicit.
+  metric_for_best: "val_acc_recording"
+  # [NEW] EMA window over the metric before comparing. 1 = no smoothing.
+  smoothing_window: 1
+  # [NEW] Minimum absolute improvement required to reset early-stop
+  # patience. 0.0 = any strict improvement resets (Keras default).
+  # Increase to e.g. 1e-3 to filter noise on a noisy metric.
+  min_delta: 0.0
+  # [NEW] Phase-aware early stopping. When set, patience may only fire
+  # once learning_rate_this_epoch drops below this value. Prevents
+  # premature stopping during the high-LR plateau at the start of
+  # cosine schedules. `null` = old behavior (no gate). For a cosine at
+  # peak LR 3e-4, a sensible value is 3.0e-5 (10% of peak).
+  early_stop_below_lr: null
+  # ── Compilation ──────────────────────────────────────────────────────────
+  compile_model: false
+
+  # ── Mixed precision ──────────────────────────────────────────────────────
+  mixed_precision:
+    enabled: true
+    use_bfloat16: false
+
+  # ── Scheduler ────────────────────────────────────────────────────────────
+  scheduler_type: "cosine"   # constant | cosine | linear_decay | cosine_warm_restarts | reduce_on_plateau | one_cycle
+  warmup_epochs: 5
+  min_lr: 1.0e-6
+  # For cosine, T_max defaults to training.epochs when null.
+  t_max: null
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Augmentation
+#   Consumed by: src/data/augmentations/*
+# ─────────────────────────────────────────────────────────────────────────────
+augmentation:
+  enabled: true
+  prob: 0.5
+  num_freq_masks: 2
+  freq_mask_param: 6
+  num_time_masks: 2
+  time_mask_param: 10
+
+acoustic_augmentation:
+  enabled: true
+  noise_level: 0.05
+  noise_prob: 1.0
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Windowing / temporal sampling
+#   Consumed by: src/data/windowing/factory.py, src/data/datasets/base.py
+# ─────────────────────────────────────────────────────────────────────────────
+window:
+  # sliding  | random | queue | center
+  #   queue:   per-recording shuffled cycle; every window seen once per cycle
+  #   random:  i.i.d. random window per recording (may repeat)
+  #   sliding: deterministic cyclic; correlated batch composition across epochs
+  #   center:  deterministic center (eval only)
+  #
+  # Default "sliding" matches the current behavior exactly. Recommended
+  # production setting (Phase 1.3): strategy: "queue", n_per_epoch: 4.
+  strategy: "queue"
+  stride: 256
+  # [NEW] Only used by "queue". Number of windows drawn per recording per
+  # epoch. min(n_per_epoch, len(starts)) is actually used, so short
+  # recordings gracefully yield the whole recording.
+  n_per_epoch: 4
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Logging
+#   Consumed by: src/trainers/*, experiments/experiment_runner.py
+# ─────────────────────────────────────────────────────────────────────────────
+logging:
+  use_wandb: true
+  # Replaces the hardcoded fallback in _merge_config_with_hyperparams:
+  #   config["logging"]["wandb_project"] = "bird-song-classifier"
+  wandb_project: "bird-song-classifier"
+  # Per-run; populated by ExperimentManager at run-creation time.
+  wandb_run_name: null
+  wandb_run_id: null
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SSL (SimCLR) training
+#   Consumed by: src/trainers/simclr*.py
+# ─────────────────────────────────────────────────────────────────────────────
+ssl:
+  temperature: 0.07
+  projection_dim: 128
+  projection_hidden_dim: 256
