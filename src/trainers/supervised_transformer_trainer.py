@@ -1,6 +1,7 @@
 # src/trainers/supervised_transformer_trainer.py
 
 import json
+import warnings
 from typing import Dict, Any, List
 from collections import defaultdict
 
@@ -8,7 +9,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import f1_score
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -37,6 +38,7 @@ def supervised_val_collate_fn(batch):
 
 
 def aggregate_recordings(logits_all, labels_all, recording_ids_all):
+    """Aggregate window-level logits to recording-level by mean."""
     groups: Dict[str, list] = defaultdict(list)
     for i, rec_id in enumerate(recording_ids_all):
         groups[str(rec_id)].append(i)
@@ -52,13 +54,65 @@ def aggregate_recordings(logits_all, labels_all, recording_ids_all):
     return rec_ids, rec_targets, rec_logits
 
 
+def _build_split_units(
+    df: pd.DataFrame,
+    split_by_individual: bool,
+    individual_cols: List[str],
+) -> pd.Series:
+    """Return a per-row unit ID used for groupwise splitting.
+
+    When ``split_by_individual`` is true and at least one column from
+    ``individual_cols`` exists in ``df``, the unit is a composite of
+    those columns — recordings sharing a unit are treated as the same
+    individual/session and always land in the same split. Otherwise the
+    unit is the DataFrame index (per-recording split).
+    """
+    if split_by_individual:
+        available = [c for c in individual_cols if c in df.columns]
+        if not available:
+            warnings.warn(
+                f"data.split_by_individual=true but none of "
+                f"{individual_cols} exist in the DataFrame. "
+                f"Falling back to per-recording split. Val accuracy will "
+                f"overstate cross-individual generalization.",
+                stacklevel=2,
+            )
+        else:
+            return df[available].astype(str).agg("|".join, axis=1)
+    return df.index.astype(str)
+
+
 class SupervisedTransformerExperimentTrainer(BaseTrainer):
-    _weight_decay_default: float = 0.01
+    """Supervised classifier over spectrogram windows.
+
+    Class labels come from ``config["data"]["label_column"]`` (default
+    ``"canonical_species"``). The train/val/test split is groupwise on
+    individuals when ``data.split_by_individual`` is true, so val
+    measures cross-individual generalization rather than recording-level
+    memorization.
+    """
 
     def __init__(self, config, run_dir, callbacks=None):
-        self.best_monitor = "val_acc"
+        self.val_acc_history: List[float] = []
+
+        # Read smoothing from config to decide the monitored metric name.
+        # With smoothing_window <= 1, we monitor raw "val_acc".
+        smoothing_window = config["training"]["smoothing_window"]
+        self.best_monitor = "val_acc_smoothed" if smoothing_window > 1 else "val_acc"
         self.best_mode = "max"
-        self.criterion = nn.CrossEntropyLoss()
+
+        # Smoothed loss used for training. Val loss uses plain CE so the
+        # reported number is comparable across configs.
+        self.criterion = nn.CrossEntropyLoss(
+            label_smoothing=config["training"]["label_smoothing"]
+        )
+        self.val_criterion = nn.CrossEntropyLoss()
+
+        # Override the class-level fallback with the config value so any
+        # base-trainer code that reads _weight_decay_default sees the
+        # resolved config, not the hardcoded 0.01.
+        self._weight_decay_default = config["training"]["weight_decay"]
+
         super().__init__(config, run_dir, callbacks)
         self.trainer_state["objective"] = "supervised_transformer"
 
@@ -67,7 +121,9 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
             EarlyStoppingCallback(
                 monitor=self.best_monitor,
                 mode=self.best_mode,
-                patience=self.config["training"].get("patience", 15),
+                patience=self.config["training"]["patience"],
+                min_delta=self.config["training"].get("min_delta"),
+                below_lr=self.config["training"].get("early_stop_below_lr"),
             ),
             JSONLoggerCallback(self.run_dir),
             PlotMetricsCallback(self.run_dir),
@@ -78,55 +134,133 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
             WandBLoggerCallback(self.config, self.run_dir),
         ]
 
+    # ── Data loading ────────────────────────────────────────────────────
+
     def get_dataloaders(self, df: pd.DataFrame):
         batch_size = self.config["training"]["batch_size"]
         num_workers = self.config["training"]["num_workers"]
         segment_size = self.config["audio"]["segment_size"]
         window_config = self.config["window"]
+        data_cfg = self.config["data"]
+        label_col = data_cfg["label_column"]
 
-        seed = self.config.get("experiment", {}).get("seed", 42)
-        test_size = self.config["training"].get("test_size", 0.15)
-        val_size = self.config["training"].get("val_size", 0.15)
+        seed = self.config["experiment"]["seed"]
+        val_fraction = data_cfg["val_fraction"]
+        test_fraction = data_cfg["test_fraction"]
 
-        min_eval_split = min(val_size, test_size)
-        if min_eval_split <= 0:
-            raise ValueError("val_size and test_size must be > 0")
+        if val_fraction <= 0:
+            raise ValueError(f"data.val_fraction must be > 0; got {val_fraction}")
+        if val_fraction + test_fraction > 1.0:
+            raise ValueError(
+                f"data.val_fraction + data.test_fraction must be <= 1.0; "
+                f"got {val_fraction} + {test_fraction}"
+            )
+        if label_col not in df.columns:
+            raise KeyError(
+                f"data.label_column={label_col!r} not found in DataFrame. "
+                f"Available: {sorted(df.columns)}. "
+                f"Re-run the pipeline if the CSV predates canonicalization."
+            )
 
-        MIN_RECORDINGS_FOR_EVAL = int(np.ceil(1.0 / min_eval_split)) + 1
+        df = df.reset_index(drop=True).copy()
 
-        counts = df["scientific_name_id"].value_counts()
-        eval_classes = counts[counts >= MIN_RECORDINGS_FOR_EVAL].index
-        rare_classes = counts[counts < MIN_RECORDINGS_FOR_EVAL].index
+        # ── Build split units (individuals or recordings) ──────────────
+        df["_split_unit"] = _build_split_units(
+            df,
+            split_by_individual=data_cfg["split_by_individual"],
+            individual_cols=data_cfg["individual_id_columns"],
+        )
+        using_individuals = data_cfg["split_by_individual"] and any(
+            c in df.columns for c in data_cfg["individual_id_columns"]
+        )
 
-        eval_df = df[df["scientific_name_id"].isin(eval_classes)].copy()
-        rare_df = df[df["scientific_name_id"].isin(rare_classes)].copy()
+        # ── Route classes with too few units to train-only ─────────────
+        unit_per_class = df.groupby(label_col)["_split_unit"].nunique()
+        # We need >= 2 units per class to guarantee train + val.
+        min_units = max(2, int(np.ceil(1.0 / val_fraction)) + 1)
+        eval_classes = unit_per_class[unit_per_class >= min_units].index
+        rare_classes = unit_per_class[unit_per_class < min_units].index
 
+        eval_df = df[df[label_col].isin(eval_classes)].copy()
+        rare_df = df[df[label_col].isin(rare_classes)].copy()
+
+        if len(rare_classes) > 0:
+            unit_word = "individuals" if using_individuals else "recordings"
+            print(
+                f"⚠️  {len(rare_classes)} classes have <{min_units} "
+                f"{unit_word}; routing them entirely to train "
+                f"({len(rare_df)} rows)"
+            )
+
+        # ── Split eval classes by units ────────────────────────────────
         if len(eval_df) == 0:
             print(
-                f"WARNING: All {len(rare_classes)} classes have fewer than "
-                f"{MIN_RECORDINGS_FOR_EVAL} recordings. "
-                f"Training without validation/test split."
+                f"⚠️  All {len(rare_classes)} classes have <{min_units} "
+                f"split units. Training without validation/test split."
             )
             train_df = rare_df.copy()
-            val_df = rare_df.iloc[:0].copy()
-            test_df = rare_df.iloc[:0].copy()
+            val_df = eval_df.iloc[:0].copy()
+            test_df = eval_df.iloc[:0].copy()
         else:
-            train_df, temp_df = train_test_split(
-                eval_df,
-                test_size=val_size + test_size,
-                random_state=seed,
-                stratify=eval_df["scientific_name_id"],
-            )
-            val_df, test_df = train_test_split(
-                temp_df,
-                test_size=test_size / (val_size + test_size),
-                random_state=seed,
-                stratify=temp_df["scientific_name_id"],
-            )
-            train_df = pd.concat([train_df, rare_df], ignore_index=True)
+            rng = np.random.RandomState(seed)
+            train_idx: List[int] = []
+            val_idx: List[int] = []
+            test_idx: List[int] = []
 
+            for cls, group in eval_df.groupby(label_col):
+                units = np.array(group["_split_unit"].unique())
+                rng.shuffle(units)
+                n = len(units)
+
+                n_test = int(round(n * test_fraction)) if test_fraction > 0 else 0
+                n_val = max(1, int(round(n * val_fraction)))
+
+                # Guarantee at least 1 unit remains for train.
+                while n_val + n_test >= n:
+                    if n_test > 0:
+                        n_test -= 1
+                    elif n_val > 1:
+                        n_val -= 1
+                    else:
+                        break
+
+                val_units = set(units[:n_val])
+                test_units = set(units[n_val : n_val + n_test]) if n_test > 0 else set()
+                train_units = set(units[n_val + n_test :])
+
+                train_idx.extend(
+                    group.index[group["_split_unit"].isin(train_units)].tolist()
+                )
+                val_idx.extend(
+                    group.index[group["_split_unit"].isin(val_units)].tolist()
+                )
+                test_idx.extend(
+                    group.index[group["_split_unit"].isin(test_units)].tolist()
+                )
+
+            train_df = pd.concat([eval_df.loc[train_idx], rare_df], ignore_index=True)
+            val_df = eval_df.loc[val_idx].copy()
+            test_df = eval_df.loc[test_idx].copy()
+
+            if len(val_df) == 0:
+                warnings.warn(
+                    "val split is empty after groupwise splitting. "
+                    "Increase data.val_fraction or add more individuals "
+                    "per class.",
+                    stacklevel=2,
+                )
+            if test_fraction > 0 and len(test_df) == 0:
+                warnings.warn(
+                    "test split is empty after groupwise splitting. "
+                    "Increase data.test_fraction or add more individuals "
+                    "per class.",
+                    stacklevel=2,
+                )
+
+        # ── Build datasets ─────────────────────────────────────────────
         train_dataset = SupervisedBirdSongDataset(
             df=train_df,
+            label_column=label_col,
             segment_size=segment_size,
             train=True,
             spec_aug_config=self._get_augmentation_config(),
@@ -139,16 +273,25 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
         self.idx_to_label = train_dataset.idx_to_label
         self.class_names = [self.idx_to_label[i] for i in range(len(self.idx_to_label))]
 
+        # Val/test always use sliding windows at stride=segment_size so
+        # each recording contributes exactly ceil(T / segment_size)
+        # deterministic windows. This matches how evaluate() aggregates.
+        eval_window_config = {
+            "strategy": "sliding",
+            "stride": segment_size,
+        }
+
         val_dataset = None
         if len(val_df) > 0:
             val_dataset = SupervisedBirdSongDataset(
                 df=val_df,
+                label_column=label_col,
                 segment_size=segment_size,
                 train=False,
                 label_to_idx=self.label_to_idx,
                 min_db=self.config["audio"]["min_db"],
                 max_db=self.config["audio"]["max_db"],
-                window_config={"strategy": "sliding", "stride": segment_size},
+                window_config=eval_window_config,
                 return_recording_id=True,
             )
 
@@ -156,12 +299,13 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
         if len(test_df) > 0:
             test_dataset = SupervisedBirdSongDataset(
                 df=test_df,
+                label_column=label_col,
                 segment_size=segment_size,
                 train=False,
                 label_to_idx=self.label_to_idx,
                 min_db=self.config["audio"]["min_db"],
                 max_db=self.config["audio"]["max_db"],
-                window_config={"strategy": "sliding", "stride": segment_size},
+                window_config=eval_window_config,
                 return_recording_id=True,
             )
 
@@ -192,36 +336,38 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
                 **loader_kw,
             )
 
+    # ── Model ──────────────────────────────────────────────────────────
+
     def _build_model(self):
-        model = SupervisedTransformer(
+        return SupervisedTransformer(
             config=self.config,
             device=str(self.device),
             num_classes=len(self.class_names),
-        )
-        return model.to(self.device)
+        ).to(self.device)
 
     def _on_pre_train(self):
-        label_map_path = self.run_dir / "label_mappings.json"
-        label_map_path.write_text(
+        (self.run_dir / "label_mappings.json").write_text(
             json.dumps(
-                {"label_to_idx": self.label_to_idx, "idx_to_label": self.idx_to_label},
+                {
+                    "label_to_idx": self.label_to_idx,
+                    "idx_to_label": self.idx_to_label,
+                },
                 indent=2,
             )
         )
-        if self.config["training"].get("compile_model", False):
+        if self.config["training"]["compile_model"]:
             self.model = torch.compile(self.model)
 
     def _print_train_init(self):
         super()._print_train_init()
-        compiled = self.config["training"].get("compile_model", False)
-        print(f"    Compiled:  {compiled}")
+        print(f"    Compiled:  {self.config['training']['compile_model']}")
         print(f"    Classes:   {len(self.class_names)}")
         print(
-            f"    Test samples:  {len(self.test_loader.dataset) if self.test_loader else 0}"
+            f"    Test samples:  "
+            f"{len(self.test_loader.dataset) if self.test_loader else 0}"
         )
 
-    # NOTE: _print_epoch_summary removed - using BaseTrainer implementation
-    # which handles N/A, Best: None, LR, samples/sec, and all val_* keys.
+    # ── Epochs ─────────────────────────────────────────────────────────
 
     def _train_epoch(self, epoch: int) -> Dict[str, float]:
         self.model.train()
@@ -234,7 +380,9 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
 
         for batch_idx, (mel_segments, labels) in enumerate(
             tqdm(
-                self.train_loader, desc=f"Epoch {epoch+1}/{epochs} [Train]", leave=False
+                self.train_loader,
+                desc=f"Epoch {epoch+1}/{epochs} [Train]",
+                leave=False,
             )
         ):
             self.cb_runner.on_batch_begin(self, batch_idx, {"batch": batch_idx})
@@ -253,8 +401,7 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
 
             bs = labels.size(0)
             loss_total += loss.item() * bs
-            preds = torch.argmax(logits, dim=1)
-            correct += (preds == labels).sum().item()
+            correct += (torch.argmax(logits, dim=1) == labels).sum().item()
             total += bs
 
             self.cb_runner.on_batch_end(
@@ -289,7 +436,9 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
 
         with torch.no_grad():
             for mel_segments, labels, recording_ids in tqdm(
-                self.val_loader, desc=f"Epoch {epoch+1}/{epochs} [Val]", leave=False
+                self.val_loader,
+                desc=f"Epoch {epoch+1}/{epochs} [Val]",
+                leave=False,
             ):
                 mel_segments = mel_segments.to(self.device)
                 labels = labels.to(self.device)
@@ -305,31 +454,72 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
         if total_windows == 0:
             return {}
 
+        # ── Recording-level aggregation ────────────────────────────────
         all_logits_t = torch.cat(all_logits, dim=0)
         all_labels_t = torch.cat(all_labels, dim=0)
         _, rec_targets, rec_logits = aggregate_recordings(
             all_logits_t, all_labels_t, all_rec_ids
         )
-        rec_loss = self.criterion(
+
+        # Val loss uses plain CE (no label smoothing) so the number is
+        # comparable across training configs.
+        rec_loss = self.val_criterion(
             rec_logits.to(self.device), rec_targets.to(self.device)
         )
-        rec_preds = rec_logits.argmax(dim=1).cpu()
+
+        rec_preds = rec_logits.argmax(dim=1)
         val_acc = (rec_preds == rec_targets).float().mean().item()
         val_window_acc = correct_window / total_windows
 
-        return {
+        # Top-5 on recording-level
+        top5 = rec_logits.topk(min(5, rec_logits.size(1)), dim=1).indices
+        val_top5 = (top5 == rec_targets.unsqueeze(1)).any(dim=1).float().mean().item()
+
+        # Macro-F1 on recording-level
+        try:
+            val_macro_f1 = float(
+                f1_score(
+                    rec_targets.numpy(),
+                    rec_preds.numpy(),
+                    average="macro",
+                    zero_division=0,
+                )
+            )
+        except Exception:
+            val_macro_f1 = float("nan")
+
+        result = {
             "val_loss": rec_loss.item(),
             "val_acc": val_acc,
             "val_window_acc": val_window_acc,
+            "val_top5_acc": val_top5,
+            "val_macro_f1": val_macro_f1,
         }
+
+        # ── Optional EMA smoothing for early stopping / checkpoints ────
+        smoothing_window = self.config["training"]["smoothing_window"]
+        if smoothing_window > 1:
+            self.val_acc_history.append(val_acc)
+            if len(self.val_acc_history) > smoothing_window:
+                self.val_acc_history.pop(0)
+            result["val_acc_smoothed"] = float(np.mean(self.val_acc_history))
+
+        return result
+
+    # ── Post-training evaluation ───────────────────────────────────────
 
     def _post_train(self) -> Dict[str, Any]:
         if self.test_loader is None or len(self.test_loader.dataset) == 0:
-            print("WARNING: Test set is empty. Skipping final evaluation.")
+            print(
+                "WARNING: Test set is empty "
+                "(data.test_fraction=0 or all units routed to train). "
+                "Skipping final evaluation."
+            )
             return {
                 "accuracy": 0.0,
                 "macro_f1": 0.0,
                 "weighted_f1": 0.0,
+                "top5_accuracy": 0.0,
                 "warning": "empty_test_set",
             }
 
@@ -345,11 +535,15 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
         return self._evaluate(self.model, self.test_loader, self.class_names)
 
     def _evaluate(
-        self, model: nn.Module, test_loader: DataLoader, class_names: list
+        self,
+        model: nn.Module,
+        test_loader: DataLoader,
+        class_names: list,
     ) -> Dict:
         model.eval()
         collector = MetricsCollector(self.run_dir, class_names)
         all_logits, all_labels, all_rec_ids = [], [], []
+
         with torch.no_grad():
             for mel_segments, labels, recording_ids in tqdm(
                 test_loader, desc="Evaluating", leave=False
@@ -366,11 +560,20 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
         _, rec_targets, rec_logits = aggregate_recordings(
             all_logits, all_labels, all_rec_ids
         )
+
         probs = torch.softmax(rec_logits, dim=1).numpy()
         preds = rec_logits.argmax(dim=1).numpy()
         targets = rec_targets.numpy()
+
         collector.add_batch(preds, targets, probs)
         metrics = collector.compute_metrics()
+
+        # Top-5 on recording-level (not part of MetricsCollector)
+        top5 = rec_logits.topk(min(5, rec_logits.size(1)), dim=1).indices
+        metrics["top5_accuracy"] = (
+            (top5 == rec_targets.unsqueeze(1)).any(dim=1).float().mean().item()
+        )
+
         collector.save_metrics_json()
         collector.plot_confusion_matrix()
         collector.plot_per_class_metrics()
