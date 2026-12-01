@@ -2,9 +2,24 @@
 
 """Configuration loading and resolution utilities."""
 
+import copy
 import math
-import yaml
+import warnings
 from pathlib import Path
+
+import yaml
+
+# Where the shipped defaults live, relative to project root.
+# Callers can override this or pass None to skip defaults entirely.
+DEFAULT_CONFIG_REL_PATH = "configs/default_configs.yaml"
+
+_REQUIRED_DATA_PATH_KEYS = (
+    "raw_audio_dir",
+    "processed_npy_dir",
+    "metadata_dir",
+    "data_csv",
+)
+_REQUIRED_AUDIO_KEYS = ("sr", "n_fft", "hop_length", "n_mels")
 
 
 def get_nested_config(config: dict, dotted_path: str, default=None):
@@ -47,56 +62,166 @@ def set_nested_config(config: dict, dotted_path: str, value):
     d[keys[-1]] = value
 
 
-def load_and_resolve_config(root_dir: str | Path, config_rel_path: str) -> dict:
+def deep_merge(base: dict, override: dict) -> dict:
+    """Return a new dict = base deep-merged with override.
+
+    Semantics:
+      - Both sides dict at the same key  -> recurse
+      - Otherwise                        -> override wins (including on type mismatch)
+      - Lists and scalars                -> replaced, never merged element-wise
+      - Neither `base` nor `override` is mutated
+
+    This is the only merge primitive. Per-run dotted-path overrides are
+    handled by ``merge_config_with_overrides`` on top of this.
     """
-    Loads YAML from root_dir / config_rel_path, resolves all data paths to absolute,
-    and computes segment_size from segment_seconds.
+    result = copy.deepcopy(base)
+    for key, value in override.items():
+        existing = result.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            result[key] = deep_merge(existing, value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def merge_config_with_overrides(base: dict, overrides: dict) -> dict:
+    """Return a new config with per-run overrides applied on top of ``base``.
+
+    - Keys containing "." are treated as dotted paths and applied via
+      ``set_nested_config``.
+    - Keys without "." are set at the top level.
+    - ``base`` is never mutated.
+
+    Successor to the inline deep-copy + dotted-path loop that used to live
+    in ``experiments/experiment_runner.py::_merge_config_with_hyperparams``.
+    Uses ``copy.deepcopy`` instead of the YAML round-trip, which is both
+    faster and handles non-YAML-serializable values (e.g. None sentinels).
+    """
+    result = copy.deepcopy(base)
+    for key, value in overrides.items():
+        if "." in key:
+            set_nested_config(result, key, value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def _load_yaml(path: Path) -> dict:
+    if not path.exists():
+        raise FileNotFoundError(f"Config not found: {path}")
+    with open(path, "r") as f:
+        data = yaml.safe_load(f)
+    return data if data is not None else {}
+
+
+def load_and_resolve_config(
+    root_dir: str | Path,
+    config_rel_path: str,
+    defaults_rel_path: str | None = DEFAULT_CONFIG_REL_PATH,
+) -> dict:
+    """
+    Load defaults + user config, deep-merge, resolve paths, derive audio params.
+
+    Precedence (low -> high):
+      1. ``defaults_rel_path``   (configs/default_configs.yaml)
+      2. ``config_rel_path``     (configs/config.yaml or custom)
+
+    After merge, this function:
+      - Adds ``project_root`` and ``config_path``
+      - Resolves ``data.*`` path fields to absolute paths
+      - Derives ``audio.segment_size`` from ``audio.segment_seconds`` unless
+        the user explicitly opted into direct ``segment_size`` control
 
     Args:
         root_dir: Project root directory
-        config_rel_path: Path to config.yaml relative to root_dir. e.g. "configs/config.yaml"
+        config_rel_path: Path to the user config relative to root_dir,
+            e.g. "configs/config.yaml"
+        defaults_rel_path: Path to the shipped defaults relative to root_dir.
+            Pass ``None`` to skip the defaults layer (testing / advanced use).
 
     Returns:
-        Fully resolved config dict with absolute paths and derived audio params.
+        Fully resolved config dict.
+
+    Segment-size resolution rules:
+      - ``segment_size`` set in the user's raw config AND ``segment_seconds``
+        NOT set there -> user's ``segment_size`` is used directly (must be a
+        multiple of ``model.patch_size``; warns otherwise).
+      - Otherwise -> ``segment_size`` is derived from ``segment_seconds``.
+      - ``segment_seconds: null`` in the user config disables derivation;
+        an explicit ``segment_size`` is then required.
     """
     ROOT_DIR = Path(root_dir).resolve()
-    full_config_path = ROOT_DIR / config_rel_path
+    user_path = ROOT_DIR / config_rel_path
 
-    if not full_config_path.exists():
-        raise FileNotFoundError(f"Config not found: {full_config_path}")
+    defaults = (
+        _load_yaml(ROOT_DIR / defaults_rel_path)
+        if defaults_rel_path is not None
+        else {}
+    )
+    user = _load_yaml(user_path)
 
-    with open(full_config_path, "r") as file:
-        config = yaml.safe_load(file)
+    config = deep_merge(defaults, user)
 
     config["project_root"] = str(ROOT_DIR)
-    config["config_path"] = str(full_config_path)
+    config["config_path"] = str(user_path)
 
-    # 1. Resolve data paths to absolute
-    if "data" not in config:
-        raise KeyError("Missing 'data' section in config")
+    # ── Required sections ──────────────────────────────────────────────
+    for section in ("data", "audio", "model"):
+        if section not in config:
+            raise KeyError(
+                f"Missing '{section}' section after merging defaults "
+                f"({defaults_rel_path}) and user config ({config_rel_path})"
+            )
 
-    for key in ["raw_audio_dir", "processed_npy_dir", "metadata_dir", "data_csv"]:
+    # ── Resolve data paths to absolute ─────────────────────────────────
+    for key in _REQUIRED_DATA_PATH_KEYS:
         if key not in config["data"]:
-            raise KeyError(f"Missing 'data.{key}' in config")
-        config["data"][key] = str(ROOT_DIR / config["data"][key])
+            raise KeyError(
+                f"Missing 'data.{key}' — add it to {defaults_rel_path} "
+                f"or {config_rel_path}"
+            )
+        raw = config["data"][key]
+        p = Path(raw)
+        config["data"][key] = str(p if p.is_absolute() else ROOT_DIR / p)
 
-    # 2. Compute segment_size - all keys required, no defaults
-    if "audio" not in config or "model" not in config:
-        raise KeyError("Missing 'audio' or 'model' section in config")
-
-    audio_cfg = config["audio"]
-    model_cfg = config["model"]
-
-    for k in ["sr", "n_fft", "hop_length", "n_mels"]:
-        if k not in audio_cfg:
+    # ── Audio / model validation ───────────────────────────────────────
+    for k in _REQUIRED_AUDIO_KEYS:
+        if k not in config["audio"]:
             raise KeyError(f"Missing 'audio.{k}' in config")
-    if "patch_size" not in model_cfg:
-        raise KeyError(f"Missing 'model.patch_size' in config")
+    if "patch_size" not in config["model"]:
+        raise KeyError("Missing 'model.patch_size' in config")
 
-    if "segment_seconds" in audio_cfg:
+    # ── Derive segment_size ────────────────────────────────────────────
+    audio_cfg = config["audio"]
+    patch_size = config["model"]["patch_size"]
+
+    user_audio = (user or {}).get("audio") or {}
+    user_has_only_segment_size = (
+        "segment_size" in user_audio and "segment_seconds" not in user_audio
+    )
+    user_has_both = "segment_size" in user_audio and "segment_seconds" in user_audio
+
+    if user_has_both:
+        warnings.warn(
+            "Both audio.segment_seconds and audio.segment_size were set in "
+            "the user config; segment_seconds wins and segment_size will be "
+            "recomputed. Remove one to silence this warning.",
+            stacklevel=2,
+        )
+
+    if user_has_only_segment_size:
+        # User explicitly opted into direct segment_size control.
+        if audio_cfg["segment_size"] % patch_size != 0:
+            warnings.warn(
+                f"audio.segment_size={audio_cfg['segment_size']} is not a "
+                f"multiple of model.patch_size={patch_size}; the patch "
+                f"embedding will trim the tail.",
+                stacklevel=2,
+            )
+    elif audio_cfg.get("segment_seconds") is not None:
+        # Derive from segment_seconds (default or user-provided).
         sr = audio_cfg["sr"]
         hop_length = audio_cfg["hop_length"]
-        patch_size = model_cfg["patch_size"]
         segment_seconds = audio_cfg["segment_seconds"]
 
         frames = int(segment_seconds * sr / hop_length)
@@ -107,13 +232,14 @@ def load_and_resolve_config(root_dir: str | Path, config_rel_path: str) -> dict:
         audio_cfg["segment_seconds_actual"] = segment_size * hop_length / sr
 
         print(
-            f"✓ segment_seconds={segment_seconds}s -> {frames} frames -> segment_size={segment_size} "
+            f"✓ segment_seconds={segment_seconds}s -> {frames} frames "
+            f"-> segment_size={segment_size} "
             f"({segment_size * hop_length / sr:.2f}s) [patch={patch_size}]"
         )
-
     elif "segment_size" not in audio_cfg:
         raise KeyError(
-            "config['audio'] must contain either 'segment_seconds' or 'segment_size'"
+            "config['audio'] must contain either a non-null "
+            "'segment_seconds' or an explicit 'segment_size'"
         )
 
     return config
@@ -142,16 +268,17 @@ def resolve_metadata_csv_path(config):
         raise KeyError(f"Missing keys in config['audio']: {missing}")
 
     # Build exact expected filename signature
-    signature = f"sr{audio_cfg['sr']}_nfft{audio_cfg['n_fft']}_hop{audio_cfg['hop_length']}_nmel{audio_cfg['n_mels']}"
+    signature = (
+        f"sr{audio_cfg['sr']}_nfft{audio_cfg['n_fft']}_"
+        f"hop{audio_cfg['hop_length']}_nmel{audio_cfg['n_mels']}"
+    )
 
-    # We expect the csv to CONTAIN this exact signature as a whole block
     expected_name_part = signature.lower()
 
     csv_files = sorted(metadata_dir_path.glob("*.csv"))
     if not csv_files:
         raise FileNotFoundError(f"No metadata CSV files found in {metadata_dir_path}")
 
-    # Find exact match
     matches = [p for p in csv_files if expected_name_part in p.stem.lower()]
 
     if len(matches) == 0:
@@ -168,3 +295,36 @@ def resolve_metadata_csv_path(config):
         )
 
     return str(matches[0])
+
+
+def bootstrap_config_path(root_dir: str | Path) -> str:
+    """Resolve the user config path from defaults when --config isn't passed.
+
+    Reads ``experiment.default_config_path`` from ``default_configs.yaml``.
+    Both ``experiments/experiment_runner.py`` and
+    ``pipeline/pipeline_runner.py`` use this to avoid hardcoding a fallback
+    config path in their own argparse defaults.
+
+    Args:
+        root_dir: Project root directory.
+
+    Returns:
+        The default user config path, relative to ``root_dir``.
+
+    Raises:
+        FileNotFoundError: If ``default_configs.yaml`` is missing. Callers
+            should pass ``--config`` explicitly in that case.
+    """
+    root = Path(root_dir).resolve()
+    defaults_path = root / DEFAULT_CONFIG_REL_PATH
+    if not defaults_path.exists():
+        raise FileNotFoundError(
+            f"Cannot bootstrap: default config file missing at "
+            f"{defaults_path}. Pass --config explicitly or restore "
+            f"{DEFAULT_CONFIG_REL_PATH}."
+        )
+    with open(defaults_path, "r") as f:
+        defaults = yaml.safe_load(f) or {}
+    return (defaults.get("experiment") or {}).get(
+        "default_config_path"
+    ) or "configs/config.yaml"
