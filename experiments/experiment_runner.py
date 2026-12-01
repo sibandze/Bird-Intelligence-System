@@ -80,7 +80,7 @@ class ExperimentManager:
         """
         # ── Load config first (needed to resolve remaining args) ────────
         if base_config_path is None:
-            base_config_path = _bootstrap_config_path(self.ROOT_DIR)
+            base_config_path = bootstrap_config_path(self.ROOT_DIR)
         self.base_config_path = Path(base_config_path)
 
         config_rel_path = (
