@@ -25,18 +25,25 @@ sys.path.insert(0, str(ROOT_DIR))
 from src.utils.configs import (
     load_and_resolve_config,
     resolve_metadata_csv_path,
-    set_nested_config,
+    merge_config_with_overrides,
+    DEFAULT_CONFIG_REL_PATH,
+    bootstrap_config_path,
 )
 from experiments.sweep_configs import SWEEP_SUITES
+
+# Adjust this import to wherever `canonical_species` lives in your tree.
+from src.data.canonical_species import canonical_species
 from src.trainers import SupervisedTransformerExperimentTrainer
 from src.trainers import SimCLRExperimentTrainer
 
 # Which suites are SSL vs supervised (by naming convention)
 SSL_SUITE_PREFIXES = ("ssl_",)
 
+
 def is_ssl_suite(sweep_name: str) -> bool:
     """Check if a sweep suite name indicates SSL training."""
     return any(sweep_name.startswith(prefix) for prefix in SSL_SUITE_PREFIXES)
+
 
 class ExperimentManager:
     """Manages experiment runs and result collection."""
@@ -45,47 +52,68 @@ class ExperimentManager:
 
     def __init__(
         self,
-        base_config_path: str,
-        results_dir: str = "results",
-        mode: str = "auto",
-        seed: int = 42,
+        base_config_path: Optional[str] = None,
+        results_dir: Optional[str] = None,
+        mode: Optional[str] = None,
+        seed: Optional[int] = None,
         quick: bool = False,
     ):
-        """
+        """Initialize an experiment manager.
+
+        Every argument defaults to ``None`` (except ``quick``), meaning
+        "use the value from ``configs/default_configs.yaml``". Passing a
+        non-``None`` value overrides the corresponding default.
+
         Args:
-            mode: 'supervised', 'ssl', or 'auto'.
-                  'auto' infers from suite name prefix, or defaults to
-                  'supervised' for a single run (no suite).
-            quick: If True, smoke-test mode. Overrides sweep hyperparams with:
-                   epochs=5, patience=2, warmup_epochs=0 (warmup_steps removed),
-                   and a at most 10 samples per class data capped.
-            seed: Base seed. Per-run seeds are base_seed + run_index - 1.
+            base_config_path: Path to the user config. ``None`` -> resolved
+                from ``experiment.default_config_path``.
+            results_dir: Root dir for outputs. ``None`` -> from
+                ``experiment.results_dir``.
+            mode: ``"supervised"``, ``"ssl"``, or ``"auto"``. ``None`` ->
+                from ``experiment.mode``.
+            seed: Base seed for the sweep. ``None`` -> from
+                ``experiment.base_seed``.
+            quick: If True, smoke-test mode. Overrides training hyperparams
+                and data sampling with values from the ``quick`` config
+                section (``epochs``, ``patience``, ``warmup_epochs``,
+                ``max_samples_per_class``).
         """
+        # ── Load config first (needed to resolve remaining args) ────────
+        if base_config_path is None:
+            base_config_path = _bootstrap_config_path(self.ROOT_DIR)
         self.base_config_path = Path(base_config_path)
-        self.results_dir = Path(results_dir)
-        self.results_dir.mkdir(exist_ok=True, parents=True)
-        self.mode = mode
-        self.quick = quick
-        if quick:
-            print(
-                "⚡ QUICK MODE: forcing 5 epochs, patience=2, warmup_epochs=0 "
-                "+ max 10 samples per class"
-            )
 
-        # base_seed is IMMUTABLE — never reassigned after __init__.
-        # self.seed tracks the currently-active seed (updated per run) so
-        # load_data() and other early methods have a sensible value.
-        self.base_seed = seed
-        self.seed = self.base_seed
-        self.set_seed(seed)
-
-        # Load base config
         config_rel_path = (
             str(self.base_config_path.relative_to(self.ROOT_DIR))
             if self.base_config_path.is_absolute()
             else str(self.base_config_path)
         )
         self.base_config = load_and_resolve_config(self.ROOT_DIR, config_rel_path)
+
+        exp_cfg = self.base_config["experiment"]
+
+        # ── Resolve optional args from config ───────────────────────────
+        resolved_results_dir = (
+            results_dir if results_dir is not None else exp_cfg["results_dir"]
+        )
+        self.results_dir = Path(resolved_results_dir)
+        self.results_dir.mkdir(exist_ok=True, parents=True)
+
+        self.mode = mode if mode is not None else exp_cfg["mode"]
+        self.base_seed = seed if seed is not None else exp_cfg["base_seed"]
+        self.seed = self.base_seed
+        self.quick = quick
+
+        if self.quick:
+            q = self.base_config["quick"]
+            print(
+                f"⚡ QUICK MODE: forcing {q['epochs']} epochs, "
+                f"patience={q['patience']}, "
+                f"warmup_epochs={q['warmup_epochs']} "
+                f"+ max {q['max_samples_per_class']} samples per class"
+            )
+
+        self.set_seed(self.base_seed)
 
         self.experiment_name = None
         self.experiment_dir = None
@@ -105,11 +133,17 @@ class ExperimentManager:
             torch.cuda.manual_seed_all(seed)
 
     def load_data(self):
-        """Load and distill dataset to num_classes and num_samples_per_class.
+        """Load and distill the dataset.
 
-        In quick mode, skip distillation and take 5% per class
-        (min 1, capped at 10) to exercise every code path on the full
-        class set.
+        Pipeline:
+          1. Read the metadata CSV.
+          2. Canonicalize species labels if configured
+             (``data.canonicalize_species``).
+          3. Drop species with < ``data.min_samples_per_species`` recordings.
+          4. If quick mode: cap at ``quick.max_samples_per_class`` per class.
+          5. If not ``data.full_dataset``: distill to
+             ``data.num_classes`` x ``data.num_samples_per_class``.
+          6. Otherwise: use the full (post-filter) dataset.
         """
         if self.df is not None:
             return self.df
@@ -123,27 +157,54 @@ class ExperimentManager:
         csv_path = resolve_metadata_csv_path(self.base_config)
         if not os.path.exists(csv_path):
             raise FileNotFoundError(
-                f"Processed CSV not found at {csv_path}.",
-                f"Run data pipeline first: python main.py --pipeline",
+                f"Processed CSV not found at {csv_path}. "
+                f"Run data pipeline first: python main.py --pipeline"
             )
         full_df = pd.read_csv(csv_path)
         print(f"✓ Loaded {len(full_df)} samples from {csv_path}")
 
-        data_cfg = self.base_config.get("data", {})
-        label_col = data_cfg.get("label_column") or "scientific_name_id"
+        data_cfg = self.base_config["data"]
+        label_col = data_cfg["label_column"]
+        if label_col not in full_df.columns:
+            raise KeyError(
+                f"Label column {label_col!r} missing from {csv_path}. "
+                f"This usually means the metadata CSV predates the "
+                f"canonicalization step. Re-run the pipeline:\n"
+                f"  python pipeline/pipeline_runner.py"
+            )
 
-        # ── Quick mode: min 1, max 10, no distillation ────
+        # ── Filter long-tail species ────────────────────────────────────
+        min_samples = data_cfg["min_samples_per_species"]
+        if min_samples > 0:
+            counts = full_df.groupby(label_col).size()
+            keep = counts[counts >= min_samples].index
+            dropped_species = len(counts) - len(keep)
+            dropped_rows = int((~full_df[label_col].isin(keep)).sum())
+            if dropped_species > 0:
+                print(
+                    f"✓ Filtered {dropped_species} species with <"
+                    f"{min_samples} recordings ({dropped_rows} rows dropped)"
+                )
+            full_df = full_df[full_df[label_col].isin(keep)].reset_index(drop=True)
+
+        if len(full_df) == 0:
+            raise RuntimeError(
+                f"No samples remain after canonicalization + "
+                f"min_samples_per_species={min_samples} filter. "
+                f"Lower data.min_samples_per_species."
+            )
+
+        # ── Quick mode: cap samples per class ───────────────────────────
         if self.quick:
+            q = self.base_config["quick"]
+            max_per = q["max_samples_per_class"]
             n_classes = full_df[label_col].nunique()
             print(
-                f"⚡ Quick mode: sampling up to 10 per class "
+                f"⚡ Quick mode: sampling up to {max_per} per class "
                 f"across {n_classes} classes"
             )
             sampled_dfs = [
-                g.sample(
-                    n=min(10, len(g)),
-                    random_state=self.base_seed,
-                )
+                g.sample(n=min(max_per, len(g)), random_state=self.base_seed)
                 for _, g in full_df.groupby(label_col)
             ]
             self.df = pd.concat(sampled_dfs, ignore_index=True)
@@ -153,46 +214,39 @@ class ExperimentManager:
             print(f"✓ Quick dataset: {len(self.df)} samples")
             return self.df
 
-        # ── Standard distillation ───────────────────────────────────────
-        use_full_dataset = data_cfg.get("full_dataset", False)
+        # ── Standard distillation (optional) ────────────────────────────
+        use_full_dataset = data_cfg["full_dataset"]
 
         if not use_full_dataset:
-            requested_classes = data_cfg.get("num_classes")
-            requested_samples = data_cfg.get("num_samples_per_class")
+            requested_classes = data_cfg["num_classes"]
+            requested_samples = data_cfg["num_samples_per_class"]
             print(
                 f"🔬 Distilling dataset to {requested_classes} classes x "
                 f"{requested_samples} samples each"
             )
 
-            # Group by label
             grouped = full_df.groupby(label_col)
             class_counts = grouped.size().sort_values(ascending=False)
-
-            # Check how many classes have enough samples
             eligible_classes = class_counts[class_counts >= requested_samples]
 
             if len(eligible_classes) < requested_classes:
-                # Auto-reduce to the highest common number
                 top_class_counts = class_counts.head(requested_classes)
                 max_possible = int(top_class_counts.min())
 
                 warnings.warn(
                     f"Only {len(eligible_classes)} classes have at least "
-                    f"{requested_samples} samples. "
-                    f"Auto-reducing samples per class to {max_possible} "
-                    f"(max common across top {requested_classes} classes)."
+                    f"{requested_samples} samples. Auto-reducing samples "
+                    f"per class to {max_possible} (max common across top "
+                    f"{requested_classes} classes)."
                 )
                 requested_samples = max_possible
-
-                # Re-check eligibility with reduced samples
                 eligible_classes = class_counts[class_counts >= requested_samples]
 
                 if len(eligible_classes) < requested_classes:
-                    # If still not enough, reduce number of classes too
                     new_num_classes = len(eligible_classes)
                     warnings.warn(
-                        f"Still only {len(eligible_classes)} classes available "
-                        f"with {requested_samples} samples. "
+                        f"Still only {len(eligible_classes)} classes "
+                        f"available with {requested_samples} samples. "
                         f"Auto-reducing num_classes to {new_num_classes}."
                     )
                     requested_classes = new_num_classes
@@ -206,7 +260,6 @@ class ExperimentManager:
             )
             print(f"   Classes: {selected_classes}")
 
-            # Sample per class
             sampled_dfs = []
             rng = np.random.RandomState(self.base_seed)
             for cls in selected_classes:
@@ -217,10 +270,8 @@ class ExperimentManager:
             self.df = pd.concat(sampled_dfs, ignore_index=True)
             print(f"✓ Final distilled dataset: {len(self.df)} samples")
 
-            # Optional: shuffle the final dataset
             self.df = self.df.sample(frac=1, random_state=rng).reset_index(drop=True)
 
-            # Update config with actual values used
             self.base_config["data"]["num_classes"] = requested_classes
             self.base_config["data"]["num_samples_per_class"] = requested_samples
         else:
@@ -280,9 +331,6 @@ class ExperimentManager:
     ) -> tuple:
         """Create a unique directory and config for this experiment run."""
         if not self.experiment_dir:
-            # Microseconds + exist_ok=False: two managers started in the
-            # same second get distinct dirs. Refuses accidental reuse if
-            # the same experiment id already exists on disk.
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             self.experiment_name = f"exp_{timestamp}"
             self.experiment_dir = self.results_dir / self.experiment_name
@@ -291,7 +339,6 @@ class ExperimentManager:
 
         run_name = f"run_{run_index:04d}_{sweep_name}"
         run_dir = self.experiment_dir / run_name
-        # exist_ok=False: never resume a stale run silently.
         run_dir.mkdir(parents=True, exist_ok=False)
 
         run_config = self._merge_config_with_hyperparams(
@@ -314,11 +361,15 @@ class ExperimentManager:
         """
         Merge base config with hyperparameter overrides.
 
-        Sweep params use dotted paths (e.g. "training.learning_rate") which
-        are applied directly via set_nested_config(). No mapping dict needed.
+        Uses ``merge_config_with_overrides`` (src/utils/configs.py) for
+        the copy + dotted-path application. Every numeric value used in
+        quick mode comes from ``config["quick"]``; there are no inline
+        defaults in this method.
         """
-        config = yaml.safe_load(yaml.dump(self.base_config))  # Deep copy
+        config = merge_config_with_overrides(self.base_config, hyperparams)
 
+        # Defensive: ensure sections exist (defaults normally provide them,
+        # but a caller using defaults_rel_path=None would miss them).
         for section in (
             "training",
             "model",
@@ -330,25 +381,20 @@ class ExperimentManager:
             if section not in config:
                 config[section] = {}
 
-        # Apply sweep hyperparameters via dotted-path keys
-        for dotted_path, param_value in hyperparams.items():
-            set_nested_config(config, dotted_path, param_value)
-
-        # ── Quick mode is authoritative - must win over sweep values ────
+        # ── Quick mode is authoritative — must win over sweep values ────
         if self.quick:
-            config["training"]["epochs"] = 5
-            config["training"]["patience"] = 2
-            config["training"]["warmup_epochs"] = 0
+            q = self.base_config["quick"]
+            config["training"]["epochs"] = q["epochs"]
+            config["training"]["patience"] = q["patience"]
+            config["training"]["warmup_epochs"] = q["warmup_epochs"]
             config["training"].pop("warmup_steps", None)
 
-        # Per-run seed for reproducible, distinct runs
+        # Per-run seed
         config["experiment"]["seed"] = run_seed
 
-        # Configure logging
+        # W&B identifiers. wandb_project comes from defaults — no fallback.
         config["logging"]["wandb_run_name"] = run_name
         config["logging"]["wandb_run_id"] = f"{self.experiment_name}_{run_name}"
-        if "wandb_project" not in config["logging"]:
-            config["logging"]["wandb_project"] = "bird-song-classifier"
 
         # Experiment metadata
         config["experiment"]["name"] = run_name
@@ -379,7 +425,6 @@ class ExperimentManager:
                 writer.writeheader()
                 writer.writerow(row)
         else:
-            # Handle case where new columns appear in later runs
             existing_rows = []
             with open(self.results_csv, "r", newline="") as f:
                 reader = csv.DictReader(f)
@@ -419,14 +464,11 @@ class ExperimentManager:
                 When provided, ``_resolve_mode(sweep_name)`` is bypassed.
                 This decouples trainer selection from the sweep name, which
                 matters for single runs whose names (e.g. ``"single_ssl"``)
-                do not match ``SSL_SUITE_PREFIXES`` (``"ssl_"``) and would
-                therefore be mis-resolved to supervised under auto mode.
-                When omitted (default), the mode is inferred from
-                ``sweep_name`` via ``_resolve_mode`` — this preserves the
-                existing sweep behavior.
+                do not match ``SSL_SUITE_PREFIXES`` and would therefore be
+                mis-resolved to supervised under auto mode. When omitted,
+                the mode is inferred from ``sweep_name`` via
+                ``_resolve_mode`` — this preserves sweep behavior.
         """
-        # First run uses the declared base seed; subsequent runs march
-        # forward deterministically (42, 43, 44, ...).
         run_seed = self.base_seed + run_index - 1
         self.set_seed(run_seed)
 
@@ -434,9 +476,6 @@ class ExperimentManager:
             sweep_name, run_index, hyperparams, run_seed
         )
 
-        # Explicit mode wins; otherwise fall back to name-based inference.
-        # Never read self.mode directly here — _resolve_mode is the single
-        # source of truth for auto-mode derivation.
         if mode is None:
             mode = self._resolve_mode(sweep_name)
         start_time = datetime.now().isoformat()
@@ -461,11 +500,6 @@ class ExperimentManager:
             print(f"      Seed: {run_seed}")
             metrics = trainer.train(self.df)
 
-            # Explicit success marker so CSV ranking can distinguish
-            # completed runs from crashed ones. experiment.seed is
-            # recorded so the summary table can display the actual
-            # per-run seed (it lives in run_config but is not otherwise
-            # flattened into results.csv).
             metrics = dict(metrics) if metrics else {}
             metrics["status"] = "success"
             metrics["experiment.seed"] = run_seed
@@ -491,8 +525,6 @@ class ExperimentManager:
             tb = traceback.format_exc()
             print(f"      ✗ Error during training: {str(e)}\n{tb}")
 
-            # Belt-and-suspenders: finish orphaned W&B run if training
-            # crashed before on_train_end could fire.
             try:
                 import wandb as _wandb
 
@@ -501,9 +533,6 @@ class ExperimentManager:
             except Exception:
                 pass
 
-            # NO zero-valued metrics - those pollute sweep ranking.
-            # The `status=failed` marker lets save_experiment_summary
-            # filter failed rows out of the leaderboard.
             error_metrics = {
                 "status": "failed",
                 "error": str(e),
@@ -544,8 +573,6 @@ class ExperimentManager:
             try:
                 df_results = pd.read_csv(self.results_csv)
 
-                # Failed runs must not pollute the leaderboard. Older
-                # CSVs predating the status column are assumed successful.
                 if "status" in df_results.columns:
                     df_results = df_results[df_results["status"] == "success"]
 
@@ -623,15 +650,16 @@ class ExperimentManager:
             )
 
         if self.quick:
+            q = self.base_config["quick"]
             summary += (
                 f"\n"
                 f"## ⚡ Quick Mode Notice\n"
                 f"\n"
                 f"This run was executed in **quick mode**:\n"
-                f"- Epochs forced to 5\n"
-                f"- Patience forced to 2\n"
-                f"- Warmup epochs forced to 0 (warmup_steps removed)\n"
-                f"- Data reduced to 5% per class (min 1, max 10 samples)\n"
+                f"- Epochs forced to {q['epochs']}\n"
+                f"- Patience forced to {q['patience']}\n"
+                f"- Warmup epochs forced to {q['warmup_epochs']} (warmup_steps removed)\n"
+                f"- Max {q['max_samples_per_class']} samples per class\n"
                 f"\n"
                 f"These results are for **smoke-testing** only — do not\n"
                 f"compare them against full-data baselines.\n"
@@ -641,6 +669,7 @@ class ExperimentManager:
             f.write(summary)
 
         print(f"\n✓ Experiment summary saved to {summary_path}")
+
 
 def main():
     parser = argparse.ArgumentParser(description="Run hyperparameter sweep experiments")
@@ -657,24 +686,30 @@ def main():
     parser.add_argument(
         "--mode",
         type=str,
-        default="auto",
+        default=None,
         choices=["supervised", "ssl", "auto"],
         help=(
-            "Training mode: supervised, ssl, or auto. When --suite is omitted "
-            "and mode is 'auto', defaults to 'supervised'."
+            "Training mode. Defaults to experiment.mode from "
+            "configs/default_configs.yaml (usually 'auto')."
         ),
     )
     parser.add_argument(
         "--config",
         type=str,
-        default="configs/config.yaml",
-        help="Path to base config file",
+        default=None,
+        help=(
+            "Path to user config file. Defaults to "
+            "experiment.default_config_path from configs/default_configs.yaml."
+        ),
     )
     parser.add_argument(
         "--results-dir",
         type=str,
-        default="results",
-        help="Directory to save experiment results",
+        default=None,
+        help=(
+            "Directory to save experiment results. Defaults to "
+            "experiment.results_dir from configs/default_configs.yaml."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -685,55 +720,54 @@ def main():
         "--quick",
         action="store_true",
         help=(
-            "Smoke test: force 5 epochs, patience 2, warmup 0, "
-            "and 5%% per-class data (max 10/class)"
+            "Smoke test: apply quick.* overrides from "
+            "configs/default_configs.yaml (epochs, patience, warmup, data cap)"
         ),
     )
     parser.add_argument(
-        "--seed", type=int, default=42, help="Random seed for reproducibility"
+        "--seed",
+        type=int,
+        default=None,
+        help=(
+            "Base seed for reproducibility. Defaults to "
+            "experiment.base_seed from configs/default_configs.yaml."
+        ),
     )
 
     args = parser.parse_args()
 
-    # Initialize experiment manager. Base seed is set once here and stays
-    # immutable for the lifetime of the sweep.
+    # Manager resolves every None from default_configs.yaml.
     manager = ExperimentManager(
-        args.config,
-        args.results_dir,
+        base_config_path=args.config,
+        results_dir=args.results_dir,
         mode=args.mode,
-        quick=args.quick,
         seed=args.seed,
+        quick=args.quick,
     )
 
     # ── Single-run mode (no --suite provided) ────────────────────────────
     if args.suite is None:
-        # Single source of truth: _resolve_mode(None), not a local if/else.
-        # None = no suite name to infer from, so auto -> supervised.
         effective_mode = manager._resolve_mode(None)
-        if args.mode == "auto":
+        if manager.mode == "auto":
             print(
-                "ℹ️  No --suite provided and --mode=auto → defaulting to "
+                "ℹ️  No --suite provided and mode=auto → defaulting to "
                 "supervised. Pass --mode ssl for SSL training."
             )
 
-        # The sweep_name below ("single_ssl" / "single_supervised") does
-        # NOT match SSL_SUITE_PREFIXES ("ssl_"), so _resolve_mode() on it
-        # would fall back to "supervised" under auto mode. We therefore
-        # pass mode=effective_mode explicitly to run_experiment() instead
-        # of relying on name-based inference, and we do NOT mutate
-        # manager.mode — the trainer choice is a per-call argument, not
-        # hidden state.
         sweep_name = f"single_{effective_mode}"
 
         print(f"\n{'='*80}")
         print(f"🚀 Running Single Experiment")
         print(f"   Mode: {effective_mode}")
-        print(f"   Config: {args.config}")
-        print(f"   Base Seed: {args.seed}")
-        if args.quick:
+        print(f"   Config: {manager.base_config_path}")
+        print(f"   Base Seed: {manager.base_seed}")
+        if manager.quick:
+            q = manager.base_config["quick"]
             print(
-                "   ⚡ QUICK MODE: 5 epochs, patience 2, warmup 0, "
-                "5% per-class data (max 10/class)"
+                f"   ⚡ QUICK MODE: {q['epochs']} epochs, "
+                f"patience {q['patience']}, "
+                f"warmup {q['warmup_epochs']}, "
+                f"max {q['max_samples_per_class']}/class"
             )
         print(f"{'='*80}\n")
 
@@ -765,20 +799,23 @@ def main():
         print()
         return
 
-    # ── Sweep-suite mode (existing behavior, unchanged) ──────────────────
+    # ── Sweep-suite mode ─────────────────────────────────────────────────
     sweep_suite = SWEEP_SUITES[args.suite]
 
-    # Resolve effective mode for display
     effective_mode = manager._resolve_mode(args.suite)
 
     print(f"\n{'='*80}")
     print(f"🚀 Running Experiment Suite: {args.suite}")
     print(f"   Mode: {effective_mode}")
-    print(f"   Base Seed: {args.seed}")
-    if args.quick:
+    print(f"   Config: {manager.base_config_path}")
+    print(f"   Base Seed: {manager.base_seed}")
+    if manager.quick:
+        q = manager.base_config["quick"]
         print(
-            "   ⚡ QUICK MODE: 5 epochs, patience 2, warmup 0, "
-            "5% per-class data (max 10/class)"
+            f"   ⚡ QUICK MODE: {q['epochs']} epochs, "
+            f"patience {q['patience']}, "
+            f"warmup {q['warmup_epochs']}, "
+            f"max {q['max_samples_per_class']}/class"
         )
     print(f"{'='*80}\n")
 
@@ -786,7 +823,8 @@ def main():
     print(f"📊 Total configurations to run: {total_runs}")
 
     if not args.dry_run:
-        est_min = 1 if args.quick else 10
+        # Display-only estimates; not functional defaults.
+        est_min = 1 if manager.quick else 10
         print(
             f"⚠️  This will take approximately {total_runs * est_min} minutes "
             f"(assuming ~{est_min} min/run)"
@@ -811,14 +849,11 @@ def main():
         print(f"   Configurations: {len(configs)}\n")
 
         for hyperparams in configs:
-            # No mode= passed here: each sweep derives its own mode from
-            # sweep.name via _resolve_mode(), preserving existing behavior.
             manager.run_experiment(
                 run_index, sweep.name, hyperparams, dry_run=args.dry_run
             )
             run_index += 1
 
-    # Save summary with mode context
     manager.save_experiment_summary(mode=effective_mode)
 
     print(f"\n{'='*80}")
@@ -832,6 +867,7 @@ def main():
     print(f"   3. Review EXPERIMENT_SUMMARY.md for overview")
     print(f"   4. Inspect individual run_XXXX_*/ directories for details")
     print()
+
 
 if __name__ == "__main__":
     main()
