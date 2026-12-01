@@ -35,7 +35,7 @@ def load_project_config(repo_dir: str) -> tuple[dict, dict]:
     """Load config.yaml and extract data paths + audio params."""
     import yaml  # available on Colab, or pip install pyyaml
 
-    config_path = os.path.join(repo_dir, "configs", "default_config.yaml")
+    config_path = os.path.join(repo_dir, "configs", "default_configs.yaml")
     if not os.path.exists(config_path):
         print(f"ERROR: Config not found at {config_path}")
         sys.exit(1)
