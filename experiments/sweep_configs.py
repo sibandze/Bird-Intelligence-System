@@ -1,21 +1,56 @@
 # experiments/sweep_configs.py
-"""Hyperparameter sweep configurations for experiments."""
+"""Hyperparameter sweep definitions loaded from YAML.
 
-from typing import List, Dict, Any
-from dataclasses import dataclass
+Definitions live in ``configs/sweeps.yaml`` (overridable via the
+``BIS_SWEEPS_PATH`` environment variable). This module parses that file
+into ``HyperparameterSweep`` objects and exposes two module attributes:
+
+    SWEEP_SUITES : Dict[str, List[HyperparameterSweep]]
+        Suite name -> ordered list of sweeps in that suite.
+    SWEEPS : Dict[str, HyperparameterSweep]
+        Every sweep defined in the YAML, whether or not it appears in a
+        suite. Useful for running a single sweep without wrapping it.
+
+Public API is identical to the previous hardcoded version, so
+``experiments/experiment_runner.py`` requires no changes.
+
+To add, remove, or edit a sweep: edit ``configs/sweeps.yaml``. No code
+changes are needed.
+
+The loader:
+  - Rejects duplicate YAML keys (silent overwrite is a common footgun).
+  - Validates that every suite references a sweep that exists.
+  - Warns when a param value is a string that looks like bare scientific
+    notation (e.g. ``"1e-4"``), which PyYAML parses as a string, not a
+    float. Write ``1.0e-4`` instead.
+  - Warns when a param key has no dot (likely a missing config prefix).
+  - If the YAML file is missing, both dicts are empty and a warning is
+    emitted. ``experiment_runner.py`` still works in single-run mode;
+    ``--suite`` choices will simply be unavailable.
+"""
+
 import itertools
+import os
+import re
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import yaml
+
+# =============================================================================
+# Sweep data model
+# =============================================================================
 
 
 @dataclass
 class HyperparameterSweep:
-    """
-    Defines a hyperparameter sweep over a configuration space.
+    """Defines a hyperparameter sweep over a configuration space.
 
-    Each key in `params` should be a dotted config path matching the
-    experiment runner's config structure.
-
-    Values are applied directly via set_nested_config() without a
-    separate mapping dict.
+    Each key in ``params`` should be a dotted config path matching the
+    experiment runner's config structure. Values are applied directly
+    via ``set_nested_config()`` without a separate mapping dict.
 
     Each sweep generates the Cartesian product of its parameter values.
     """
@@ -30,317 +65,210 @@ class HyperparameterSweep:
         values = list(self.params.values())
 
         configs = []
-
         for combo in itertools.product(*values):
             configs.append(dict(zip(keys, combo)))
 
         return configs
 
 
-# =====================================================================
-# SUPERVISED BASELINE SWEEPS
-# =====================================================================
+# =============================================================================
+# YAML loading
+# =============================================================================
 
-BASELINE_LEARNING_RATE_SWEEP = HyperparameterSweep(
-    name="baseline_lr_sweep",
-    description="Sweep learning rates for the supervised baseline",
-    params={
-        "training.learning_rate": [
-            3e-4,
-            5e-4,
-            1e-3,
-        ],
-    },
+# Matches bare scientific notation like ``1e-4``, ``3E-5``, ``2e5`` — the
+# exact strings PyYAML parses as *strings* even though users mean floats.
+# Requires the mantissa to be integer (no decimal point), which is what
+# makes ``1.0e-4`` (correct) distinct from ``1e-4`` (footgun).
+_BARE_SCIENTIFIC_RE = re.compile(r"^[-+]?\d+[eE][-+]?\d+$")
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that raises on duplicate mapping keys.
+
+    Default PyYAML behavior silently keeps the last value, which hides
+    typos like defining ``baseline_lr_sweep`` twice.
+    """
+
+
+def _construct_mapping(loader, node, deep=False):
+    loader.flatten_mapping(node)
+    seen = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in seen:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"found duplicate key {key!r}",
+                key_node.start_mark,
+            )
+        seen.add(key)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping,
 )
 
 
-BASELINE_BATCH_SIZE_SWEEP = HyperparameterSweep(
-    name="baseline_batch_sweep",
-    description="Sweep supervised training batch sizes",
-    params={
-        "training.batch_size": [16, 32, 64],
-    },
+def _validate_sweep_spec(
+    name: str,
+    spec: Any,
+    yaml_path: Path,
+) -> HyperparameterSweep:
+    """Turn one ``sweeps[name]`` entry into a HyperparameterSweep."""
+    if not isinstance(spec, dict):
+        raise ValueError(
+            f"Sweep {name!r} in {yaml_path} must be a mapping with "
+            f"'params' (and optional 'description'); got "
+            f"{type(spec).__name__}."
+        )
+    params = spec.get("params")
+    if not isinstance(params, dict) or not params:
+        raise ValueError(
+            f"Sweep {name!r} in {yaml_path} must have a non-empty " f"'params' mapping."
+        )
+
+    for param_key, values in params.items():
+        if not isinstance(values, list) or not values:
+            raise ValueError(
+                f"Sweep {name!r}, param {param_key!r} in {yaml_path}: "
+                f"value must be a non-empty list; got "
+                f"{type(values).__name__}."
+            )
+        if "." not in param_key:
+            warnings.warn(
+                f"Sweep {name!r}, param {param_key!r}: key has no dot. "
+                f"Sweep keys are usually dotted config paths "
+                f"(e.g. 'training.learning_rate'). If this is intentional "
+                f"(top-level key), ignore this warning.",
+                stacklevel=3,
+            )
+        for v in values:
+            if isinstance(v, str) and _BARE_SCIENTIFIC_RE.match(v):
+                warnings.warn(
+                    f"Sweep {name!r}, param {param_key!r}: value {v!r} "
+                    f"was parsed as a STRING. PyYAML treats bare scientific "
+                    f"notation as a string. If you meant a float, use a "
+                    f"decimal in the mantissa (e.g. '1.0e-4' not '1e-4').",
+                    stacklevel=3,
+                )
+
+    return HyperparameterSweep(
+        name=name,
+        description=spec.get("description", "") or "",
+        params=params,
+    )
+
+
+def _load_sweeps_yaml(
+    yaml_path: Path,
+) -> Tuple[Dict[str, HyperparameterSweep], Dict[str, List[HyperparameterSweep]]]:
+    """Parse the sweeps YAML into sweep objects and suite lists."""
+    if not yaml_path.exists():
+        raise FileNotFoundError(f"Sweeps file not found: {yaml_path}")
+
+    with open(yaml_path, "r") as f:
+        data = yaml.load(f, Loader=_UniqueKeyLoader) or {}
+
+    raw_sweeps = data.get("sweeps") or {}
+    raw_suites = data.get("suites") or {}
+
+    if not isinstance(raw_sweeps, dict):
+        raise ValueError(
+            f"'sweeps' in {yaml_path} must be a mapping; "
+            f"got {type(raw_sweeps).__name__}."
+        )
+    if not isinstance(raw_suites, dict):
+        raise ValueError(
+            f"'suites' in {yaml_path} must be a mapping; "
+            f"got {type(raw_suites).__name__}."
+        )
+
+    # ── Build sweep objects ───────────────────────────────────────────
+    sweeps: Dict[str, HyperparameterSweep] = {}
+    for name, spec in raw_sweeps.items():
+        sweeps[name] = _validate_sweep_spec(name, spec, yaml_path)
+
+    # ── Resolve suites ────────────────────────────────────────────────
+    suites: Dict[str, List[HyperparameterSweep]] = {}
+    for suite_name, sweep_names in raw_suites.items():
+        if not isinstance(sweep_names, list):
+            raise ValueError(
+                f"Suite {suite_name!r} in {yaml_path} must be a list of "
+                f"sweep names; got {type(sweep_names).__name__}."
+            )
+        resolved: List[HyperparameterSweep] = []
+        for sn in sweep_names:
+            if not isinstance(sn, str):
+                raise ValueError(
+                    f"Suite {suite_name!r}: entries must be sweep name "
+                    f"strings; got {type(sn).__name__} ({sn!r})."
+                )
+            if sn not in sweeps:
+                raise ValueError(
+                    f"Suite {suite_name!r} references unknown sweep "
+                    f"{sn!r}. Defined sweeps: {sorted(sweeps.keys())}"
+                )
+            resolved.append(sweeps[sn])
+
+        if not resolved:
+            warnings.warn(
+                f"Suite {suite_name!r} in {yaml_path} is empty; it will "
+                f"produce 0 configurations.",
+                stacklevel=3,
+            )
+        suites[suite_name] = resolved
+
+    return sweeps, suites
+
+
+# =============================================================================
+# Module-level load
+# =============================================================================
+
+#: Path to the sweeps YAML. Override with the ``BIS_SWEEPS_PATH`` env var.
+SWEEPS_PATH: Path = Path(
+    os.environ.get(
+        "BIS_SWEEPS_PATH",
+        str(Path(__file__).resolve().parent.parent / "configs" / "sweeps.yaml"),
+    )
 )
 
+#: Every sweep defined in the YAML, keyed by name.
+SWEEPS: Dict[str, HyperparameterSweep] = {}
 
-BASELINE_ARCHITECTURE_SWEEP = HyperparameterSweep(
-    name="baseline_arch_sweep",
-    description="Joint sweep over supervised Transformer architecture",
-    params={
-        "model.embed_dim": [128, 256, 512],
-        "model.num_layers": [3, 6, 12],
-        "model.heads": [4, 8, 16],
-    },
-)
+#: Suites, keyed by suite name, each an ordered list of sweeps.
+#: This is what ``experiments/experiment_runner.py`` iterates.
+SWEEP_SUITES: Dict[str, List[HyperparameterSweep]] = {}
 
 
-BASELINE_DROPOUT_SWEEP = HyperparameterSweep(
-    name="baseline_dropout_sweep",
-    description="Sweep model dropout rates",
-    params={
-        "model.dropout": [0.0, 0.1, 0.2, 0.3],
-    },
-)
+def reload_sweeps(path: Optional[Path] = None) -> None:
+    """(Re)load sweeps from YAML. Safe to call multiple times.
+
+    Useful from notebooks or REPL after editing ``configs/sweeps.yaml``.
+    On missing file: clears both ``SWEEPS`` and ``SWEEP_SUITES`` and
+    warns. Single-run mode in ``experiment_runner.py`` continues to work;
+    ``--suite`` choices are simply unavailable until the file exists.
+    """
+    global SWEEPS, SWEEP_SUITES
+
+    target = path if path is not None else SWEEPS_PATH
+    if not target.exists():
+        warnings.warn(
+            f"Sweeps file not found at {target}. "
+            f"SWEEP_SUITES is empty; --suite is unavailable. "
+            f"Set BIS_SWEEPS_PATH or create the file.",
+            stacklevel=2,
+        )
+        SWEEPS = {}
+        SWEEP_SUITES = {}
+        return
+
+    SWEEPS, SWEEP_SUITES = _load_sweeps_yaml(target)
 
 
-# ---------------------------------------------------------------------
-# Supervised augmentation sweeps
-# These are separated to improve interpretability.
-# ---------------------------------------------------------------------
-
-BASELINE_AUGMENTATION_PROB_SWEEP = HyperparameterSweep(
-    name="baseline_augmentation_prob",
-    description="Sweep SpecAugment application probability",
-    params={
-        "augmentation.prob": [0.0, 0.3, 0.5, 0.7],
-    },
-)
-
-
-BASELINE_FREQ_MASK_SWEEP = HyperparameterSweep(
-    name="baseline_freq_mask",
-    description="Sweep SpecAugment frequency masking strength",
-    params={
-        "augmentation.freq_mask_param": [3, 6, 10],
-    },
-)
-
-
-BASELINE_TIME_MASK_SWEEP = HyperparameterSweep(
-    name="baseline_time_mask",
-    description="Sweep SpecAugment time masking strength",
-    params={
-        "augmentation.time_mask_param": [5, 10, 20],
-    },
-)
-
-
-# =====================================================================
-# TARGETED SUPERVISED SWEEPS
-# =====================================================================
-
-FOCUSED_LR_WEIGHT_DECAY_SWEEP = HyperparameterSweep(
-    name="focused_lr_weight_decay",
-    description="Jointly fine-tune learning rate and AdamW weight decay",
-    params={
-        "training.learning_rate": [1e-4, 3e-4, 5e-4],
-        "training.weight_decay": [0.0, 1e-5, 1e-4],
-    },
-)
-
-
-# ---------------------------------------------------------------------
-# Scheduler selection
-# ---------------------------------------------------------------------
-SCHEDULER_TYPE_SWEEP = HyperparameterSweep(
-    name="scheduler_type",
-    description="Compare scheduler policies without warmup",
-    params={
-        "training.scheduler_type": [
-            "constant",
-            "cosine",
-            "linear_decay",
-            "reduce_on_plateau",
-            "cosine_warm_restarts",
-        ],
-        "training.warmup_epochs": [0],
-    },
-)
-
-# ---------------------------------------------------------------------
-# Warmup ablation
-#
-# Keep the scheduler fixed so this experiment isolates the effect
-# of warmup duration.
-# ---------------------------------------------------------------------
-WARMUP_EPOCHS_SWEEP = HyperparameterSweep(
-    name="warmup_epochs",
-    description="Ablate warmup duration with cosine scheduling",
-    params={
-        "training.scheduler_type": ["cosine"],
-        "training.warmup_epochs": [0, 2, 5, 10],
-    },
-)
-
-
-# ---------------------------------------------------------------------
-# Cosine scheduler fine-tuning
-# ---------------------------------------------------------------------
-SCHEDULER_FINETUNE_SWEEP = HyperparameterSweep(
-    name="scheduler_finetune",
-    description="Fine-tune cosine scheduler warmup (epochs) and minimum LR",
-    params={
-        "training.scheduler_type": ["cosine"],
-        "training.warmup_epochs": [2, 5, 10, 20],
-        "training.min_lr": [1e-6, 1e-5, 1e-4],
-    },
-)
-
-MIXED_PRECISION_SWEEP = HyperparameterSweep(
-    name="mixed_precision_test",
-    description="Compare mixed precision enabled and disabled",
-    params={
-        "training.mixed_precision.enabled": [False, True],
-        "training.learning_rate": [1e-4, 5e-4],
-    },
-)
-
-
-# =====================================================================
-# SELF-SUPERVISED LEARNING (SSL) SWEEPS
-# =====================================================================
-
-SSL_LEARNING_RATE_SWEEP = HyperparameterSweep(
-    name="ssl_lr_sweep",
-    description="Sweep learning rates for SimCLR pretraining",
-    params={
-        "training.learning_rate": [1e-4, 3e-4, 5e-4, 1e-3],
-    },
-)
-
-
-SSL_TEMPERATURE_SWEEP = HyperparameterSweep(
-    name="ssl_temperature_sweep",
-    description="Sweep SimCLR NT-Xent contrastive temperature",
-    params={
-        # Correct path from configs/config.yaml
-        "ssl.temperature": [0.03, 0.05, 0.07, 0.1, 0.2],
-    },
-)
-
-
-SSL_PROJECTION_SWEEP = HyperparameterSweep(
-    name="ssl_projection_sweep",
-    description="Jointly sweep SimCLR projection head dimensions",
-    params={
-        # Correct paths from configs/config.yaml
-        "ssl.projection_hidden_dim": [128, 256, 512],
-        "ssl.projection_dim": [64, 128, 256],
-    },
-)
-
-
-SSL_BATCH_SIZE_SWEEP = HyperparameterSweep(
-    name="ssl_batch_sweep",
-    description="Sweep batch sizes for SimCLR pretraining",
-    params={
-        "training.batch_size": [16, 32, 64, 128],
-    },
-)
-
-
-# ---------------------------------------------------------------------
-# SSL augmentation sweeps
-# These are separated to avoid confounding probability and mask sizes.
-# ---------------------------------------------------------------------
-
-SSL_AUGMENTATION_PROB_SWEEP = HyperparameterSweep(
-    name="ssl_augmentation_prob",
-    description="Sweep SpecAugment application probability for SSL",
-    params={
-        "augmentation.prob": [0.3, 0.5, 0.7, 0.9],
-    },
-)
-
-
-SSL_FREQ_MASK_SWEEP = HyperparameterSweep(
-    name="ssl_freq_mask",
-    description="Sweep SSL frequency masking strength",
-    params={
-        "augmentation.freq_mask_param": [4, 6, 10],
-    },
-)
-
-
-SSL_TIME_MASK_SWEEP = HyperparameterSweep(
-    name="ssl_time_mask",
-    description="Sweep SSL time masking strength",
-    params={
-        "augmentation.time_mask_param": [5, 10, 20],
-    },
-)
-
-
-SSL_WEIGHT_DECAY_SWEEP = HyperparameterSweep(
-    name="ssl_weight_decay_sweep",
-    description="Sweep AdamW weight decay for SimCLR pretraining",
-    params={
-        "training.weight_decay": [0.0, 1e-6, 1e-5, 1e-4, 1e-3],
-    },
-)
-
-
-SSL_QUICK_SANITY = HyperparameterSweep(
-    name="ssl_quick_sanity",
-    description="Minimal configuration to verify the SSL pipeline",
-    params={
-        "training.learning_rate": [3e-4],
-        "training.batch_size": [16],
-        # Correct path from configs/config.yaml
-        "ssl.temperature": [0.07],
-    },
-)
-
-
-# =====================================================================
-# SWEEP SUITES
-# =====================================================================
-
-SWEEP_SUITES = {
-    # -----------------------------------------------------------------
-    # Supervised
-    # -----------------------------------------------------------------
-    "quick_baseline": [
-        BASELINE_LEARNING_RATE_SWEEP,
-    ],
-    "standard_baseline": [
-        BASELINE_LEARNING_RATE_SWEEP,
-        BASELINE_BATCH_SIZE_SWEEP,
-        BASELINE_DROPOUT_SWEEP,
-        BASELINE_AUGMENTATION_PROB_SWEEP,
-    ],
-    "comprehensive": [
-        BASELINE_LEARNING_RATE_SWEEP,
-        BASELINE_BATCH_SIZE_SWEEP,
-        BASELINE_ARCHITECTURE_SWEEP,
-        BASELINE_DROPOUT_SWEEP,
-        BASELINE_AUGMENTATION_PROB_SWEEP,
-        BASELINE_FREQ_MASK_SWEEP,
-        BASELINE_TIME_MASK_SWEEP,
-    ],
-    "optimization_focus": [
-        FOCUSED_LR_WEIGHT_DECAY_SWEEP,
-        SCHEDULER_TYPE_SWEEP,
-        WARMUP_EPOCHS_SWEEP,
-        MIXED_PRECISION_SWEEP,
-    ],
-    "scheduler_ablation": [
-        SCHEDULER_FINETUNE_SWEEP,
-        SCHEDULER_TYPE_SWEEP,
-        WARMUP_EPOCHS_SWEEP,
-    ],
-    # -----------------------------------------------------------------
-    # SSL
-    # -----------------------------------------------------------------
-    "ssl_sanity": [
-        SSL_QUICK_SANITY,
-    ],
-    "ssl_lr": [
-        SSL_LEARNING_RATE_SWEEP,
-    ],
-    "ssl_standard": [
-        SSL_LEARNING_RATE_SWEEP,
-        SSL_TEMPERATURE_SWEEP,
-        SSL_WEIGHT_DECAY_SWEEP,
-    ],
-    "ssl_comprehensive": [
-        SSL_LEARNING_RATE_SWEEP,
-        SSL_TEMPERATURE_SWEEP,
-        SSL_PROJECTION_SWEEP,
-        SSL_BATCH_SIZE_SWEEP,
-        SSL_AUGMENTATION_PROB_SWEEP,
-        SSL_FREQ_MASK_SWEEP,
-        SSL_TIME_MASK_SWEEP,
-        SSL_WEIGHT_DECAY_SWEEP,
-    ],
-}
+# Load on import so that ``from experiments.sweep_configs import SWEEP_SUITES``
+# behaves exactly like the previous hardcoded module.
+reload_sweeps()
