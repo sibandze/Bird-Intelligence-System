@@ -3,11 +3,18 @@
 
 All defaults live in ``configs/default_configs.yaml``. This script only
 resolves the config path (from ``--config`` if provided, otherwise from
-``experiment.default_config_path``) and applies explicit runtime
-overrides on top.
+``experiment.default_config_path``), then delegates to
+``run_data_pipeline(config)``.
 
 Precedence:
-    configs/default_configs.yaml  <  configs/config.yaml  <  CLI flags
+    configs/default_configs.yaml  <  configs/config.yaml
+
+The pipeline is a batch step: canonicalize species, download audio,
+preprocess spectrograms, write the metadata CSV. It does NOT filter by
+class count or split data — those decisions live in
+``experiments/experiment_runner.load_data`` (``data.full_dataset``,
+``data.num_classes``, ``data.num_samples_per_class``,
+``data.min_samples_per_species``) and change per experiment.
 """
 
 import argparse
@@ -42,15 +49,6 @@ def main():
             "configs/default_configs.yaml."
         ),
     )
-    parser.add_argument(
-        "--full-dataset",
-        action="store_true",
-        help=(
-            "Force full-dataset processing for this invocation, overriding "
-            "data.full_dataset from the config. Ignored if the config "
-            "already sets data.full_dataset=true."
-        ),
-    )
 
     args = parser.parse_args()
 
@@ -61,22 +59,7 @@ def main():
 
     resolved_config = load_and_resolve_config(ROOT_DIR, config_path)
 
-    # ── Apply runtime overrides ────────────────────────────────────────
-    # `--full-dataset` can only *enable* full-dataset mode, never disable
-    # it — that direction would require a `--no-full-dataset` flag that
-    # isn't worth adding while data.full_dataset is the single source of
-    # truth in config. If you need to force it off for a single run,
-    # pass a custom config file with full_dataset: false.
-    #
-    # NOTE: `run_data_pipeline` still accepts `use_full_dataset` as a kwarg
-    # in addition to reading `config["data"]["full_dataset"]`. That
-    # redundancy predates this refactor. Once `run_data_pipeline` reads
-    # only from config, the kwarg (and this OR expression) can go away.
-    use_full_dataset = args.full_dataset or resolved_config.get("data", {}).get(
-        "full_dataset", False
-    )
-
-    run_data_pipeline(resolved_config, use_full_dataset=use_full_dataset)
+    run_data_pipeline(resolved_config)
 
 
 if __name__ == "__main__":
