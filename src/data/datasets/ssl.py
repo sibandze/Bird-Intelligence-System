@@ -1,5 +1,7 @@
 # src/data/datasets/ssl.py
 
+import numpy as np
+import pandas as pd
 import torch
 from .base import BaseSpectrogramDataset
 from ..augmentations import AcousticAugmentation, SpecAugmentation, AugmentationPipeline
@@ -28,7 +30,6 @@ class SSLBirdSongDataset(BaseSpectrogramDataset):
 
         self.apply_augmentation = apply_augmentation
 
-        # Add acoustic augmentations
         acoustic_cfg = acoustic_aug_config or {"enabled": True, "noise_level": 0.05}
         self.aug_pipeline.add(
             AcousticAugmentation(
@@ -38,7 +39,6 @@ class SSLBirdSongDataset(BaseSpectrogramDataset):
             )
         )
 
-        # Add spectrogram augmentations
         spec_cfg = spec_aug_config or {"enabled": True}
         self.aug_pipeline.add(
             SpecAugmentation(
@@ -52,7 +52,6 @@ class SSLBirdSongDataset(BaseSpectrogramDataset):
         )
 
     def _generate_view(self, window) -> torch.Tensor:
-        """Generate a single augmented view from a window."""
         view = self._extract_window_tensor(window)
         if self.apply_augmentation:
             view = self.aug_pipeline(view)
@@ -72,19 +71,16 @@ class SSLBirdSongDataset(BaseSpectrogramDataset):
 
 class SimCLRDataset(SSLBirdSongDataset):
     """SimCLR Specific Dataset Adapter."""
-
     pass
 
 
 class BYOLDataset(SSLBirdSongDataset):
     """BYOL Specific Dataset Adapter."""
-
     pass
 
 
 class MoCoDataset(SSLBirdSongDataset):
     """MoCo Specific Dataset Adapter."""
-
     pass
 
 
@@ -101,7 +97,6 @@ def _ssl_dual_view_collate(batch):
     return x1, x2
 
 
-# Framework-specific aliases
 simclr_collate_fn = _ssl_dual_view_collate
 byol_collate_fn = _ssl_dual_view_collate
 moco_collate_fn = _ssl_dual_view_collate
@@ -111,41 +106,167 @@ moco_collate_fn = _ssl_dual_view_collate
 # k-NN Evaluation Dataset (single-view, unaugmented, labeled)
 # ---------------------------------------------------------------------
 
+_VALID_WINDOW_STRATEGIES = frozenset({"sliding", "uniform", "center"})
+
 
 class SimCLREvalDataset(BaseSpectrogramDataset):
     """Single-view, unaugmented dataset for recording-level k-NN eval.
 
-    Yields ``(x, y, rc_id)`` per window. The caller passes a ``df`` already
-    filtered to rows with non-null labels (and, for the val split, to
-    species present in the reference split).
+    Yields ``(x, y, rc_id)`` per window. The caller passes a ``df``
+    already filtered to rows with non-null labels (and, for the val
+    split, to species present in the reference split).
+
+    Window selection
+    ----------------
+    The underlying base dataset always builds sliding windows; this class
+    then subsamples them according to ``window_strategy``:
+
+      * ``"sliding"`` — keep every sliding window (full coverage, slow).
+      * ``"uniform"`` — per recording, keep ``windows_per_recording``
+        windows evenly spaced across the recording's temporal extent.
+      * ``"center"``  — per recording, keep the single middle window.
+
+    With ``adaptive=True`` and ``window_strategy="uniform"``, the budget
+    per recording is
+        clip(ceil(duration_seconds / adaptive_max_spacing_seconds),
+             adaptive_min_windows, adaptive_max_windows)
+    so longer recordings get more windows, capped.
+
+    ``frames_per_second`` (sr / hop_length) is required only for adaptive
+    mode; the base df's ``total_frames`` column is preferred when present,
+    otherwise the budget is approximated from sliding-window count.
 
     Metadata extraction
     -------------------
     ``WindowIndex`` exposes ``recording_idx`` — a positional index into
     ``self.df`` (see ``src/data/datasets/base.py::_extract_window_tensor``).
-    That is the fast path here. We do not fall back to anything else: the
-    contract is ``df.iloc[window.recording_idx]`` yields the source row,
-    and the base dataset already relies on it.
+    That is the fast path here.
     """
 
     def __init__(
         self,
         label_column: str,
         recording_id_column: str,
+        window_strategy: str = "uniform",
+        windows_per_recording: int = 5,
+        adaptive: bool = False,
+        adaptive_min_windows: int = 3,
+        adaptive_max_windows: int = 20,
+        adaptive_max_spacing_seconds: float = 10.0,
+        frames_per_second: float = None,
         **kwargs,
     ):
-        super().__init__(**kwargs)
+        # ── Validate before touching super().__init__() ────────────────
+        if window_strategy not in _VALID_WINDOW_STRATEGIES:
+            raise ValueError(
+                f"window_strategy must be one of {sorted(_VALID_WINDOW_STRATEGIES)}, "
+                f"got {window_strategy!r}"
+            )
+        if window_strategy == "uniform" and windows_per_recording < 1:
+            raise ValueError(
+                f"windows_per_recording must be >= 1, "
+                f"got {windows_per_recording}"
+            )
+        if adaptive:
+            if window_strategy != "uniform":
+                raise ValueError(
+                    "adaptive=True requires window_strategy='uniform'"
+                )
+            if adaptive_min_windows < 1 or adaptive_max_windows < adaptive_min_windows:
+                raise ValueError(
+                    f"adaptive budget invalid: min={adaptive_min_windows}, "
+                    f"max={adaptive_max_windows}"
+                )
+            if adaptive_max_spacing_seconds <= 0:
+                raise ValueError(
+                    f"adaptive_max_spacing_seconds must be > 0, "
+                    f"got {adaptive_max_spacing_seconds}"
+                )
+            if frames_per_second is None or frames_per_second <= 0:
+                raise ValueError(
+                    "adaptive=True requires frames_per_second > 0 "
+                    "(sr / hop_length)"
+                )
+
+        # ── Store attributes BEFORE super().__init__(), because the base
+        # __init__ calls self._rebuild_window_index() which reads them. ─
         self.label_column = label_column
         self.recording_id_column = recording_id_column
+        self.window_strategy_name = window_strategy
+        self.windows_per_recording = int(windows_per_recording)
+        self.adaptive = bool(adaptive)
+        self.adaptive_min_windows = int(adaptive_min_windows)
+        self.adaptive_max_windows = int(adaptive_max_windows)
+        self.adaptive_max_spacing_seconds = float(adaptive_max_spacing_seconds)
+        self.frames_per_second = frames_per_second
 
-    def _resolve_row(self, window):
-        """Return the source df row for a WindowIndex."""
-        return self.df.iloc[int(window.recording_idx)]
+        # Force the base to build sliding windows for us to subsample.
+        if "segment_size" not in kwargs:
+            raise ValueError(
+                "SimCLREvalDataset requires segment_size kwarg"
+            )
+        seg = kwargs["segment_size"]
+        kwargs["window_config"] = {"strategy": "sliding", "stride": seg}
 
+        super().__init__(**kwargs)
+
+    # ------------------------------------------------------------------ #
+    # Window subsampling
+    # ------------------------------------------------------------------ #
+    def _rebuild_window_index(self):
+        super()._rebuild_window_index()  # sliding windows for all recs
+
+        if self.window_strategy_name == "sliding":
+            return
+
+        # Group sliding windows per recording
+        by_rec: dict = {}
+        for w in self.windows:
+            by_rec.setdefault(w.recording_idx, []).append(w)
+
+        new_windows = []
+        for rec_idx, rec_windows in by_rec.items():
+            n = len(rec_windows)
+            if self.window_strategy_name == "center":
+                new_windows.append(rec_windows[n // 2])
+            elif self.window_strategy_name == "uniform":
+                budget = self._uniform_budget(rec_idx, n)
+                if n <= budget:
+                    new_windows.extend(rec_windows)
+                else:
+                    idxs = np.linspace(0, n - 1, budget).round().astype(int)
+                    for i in idxs:
+                        new_windows.append(rec_windows[i])
+
+        self.windows = new_windows
+
+    def _uniform_budget(self, rec_idx: int, n_sliding_windows: int) -> int:
+        """Windows per recording under window_strategy='uniform'."""
+        if not self.adaptive:
+            return self.windows_per_recording
+
+        # Prefer exact total_frames from metadata if present
+        duration_seconds = None
+        if "total_frames" in self.df.columns:
+            val = self.df.iloc[rec_idx]["total_frames"]
+            if not pd.isna(val):
+                duration_seconds = int(val) / self.frames_per_second
+
+        if duration_seconds is None:
+            # Approximate: n_windows * segment_size ≈ total_frames.
+            approx_total = n_sliding_windows * self.segment_size
+            duration_seconds = approx_total / self.frames_per_second
+
+        n = int(np.ceil(duration_seconds / self.adaptive_max_spacing_seconds))
+        return int(np.clip(n, self.adaptive_min_windows, self.adaptive_max_windows))
+
+    # ------------------------------------------------------------------ #
+    # Field extraction
+    # ------------------------------------------------------------------ #
     def __getitem__(self, idx: int):
         window = self.windows[idx]
         x = self._extract_window_tensor(window)
-        row = self._resolve_row(window)
+        row = self.df.iloc[int(window.recording_idx)]
         y = row[self.label_column]
         rc_id = row[self.recording_id_column]
         return x, y, rc_id
@@ -156,10 +277,6 @@ def simclr_eval_collate_fn(batch):
 
     Input:  [(x, y, rc_id), ...]
     Output: (x_batch [B, 1, F, T], y_list, rc_id_list)
-
-    Labels / recording ids stay as Python lists so they can carry
-    arbitrary hashables (strings, numpy scalars). The k-NN evaluator
-    converts them to numpy arrays.
     """
     xs, ys, rids = zip(*batch)
     x = torch.stack(xs, dim=0)
