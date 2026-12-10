@@ -4,8 +4,8 @@
 
 Used by ``SSLKNNEvalCallback`` to score SimCLR checkpoints using a
 label-bearing eval subset. Embeddings are mean-pooled per recording
-(``rc_id``), then classified by cosine-similarity k-NN against the
-reference (train-eval) split.
+(``rc_id``), L2-normalized AFTER pooling, then classified by
+cosine-similarity k-NN against the reference (train-eval) split.
 """
 
 from typing import Iterable, Sequence
@@ -17,14 +17,13 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 
 
 def _to_pylist(v) -> list:
-    """Normalize a scalar / tensor / ndarray / sequence into a plain list."""
     if isinstance(v, torch.Tensor):
         return v.detach().cpu().tolist()
     if isinstance(v, np.ndarray):
         return v.tolist()
     if isinstance(v, (list, tuple)):
         return list(v)
-    return [v]  # scalar
+    return [v]
 
 
 @torch.inference_mode()
@@ -36,12 +35,10 @@ def extract_embeddings(
     """Return (embeddings, labels, recording_ids) as numpy arrays.
 
     ``model`` is temporarily switched to eval mode and restored in a
-    ``finally`` block. Each batch is expected to be ``(x, y, rc_id)``;
-    ``rc_id`` may be a list/tuple/ndarray/tensor of hashables.
+    ``finally`` block. Each batch must be ``(x, y, rc_id)``.
 
     Prefers ``model.encode`` when present (PooledTransformerEncoder
-    exposes it — returns the CLS-pooled embedding), otherwise falls
-    back to ``model.encoder`` or ``model`` itself.
+    exposes it), otherwise falls back to ``model.encoder`` or ``model``.
     """
     was_training = model.training
     model.eval()
@@ -83,9 +80,9 @@ def aggregate_embeddings_by_recording(
     """Mean-pool window embeddings per recording.
 
     Returns (rec_embs, rec_labels, rec_ids) with one entry per unique
-    recording id, preserving first-seen order. The caller is responsible
-    for the invariant "one label per recording id"; the last label seen
-    wins if violated.
+    recording id, preserving first-seen order. Caller is responsible for
+    the invariant "one label per recording id"; the last label seen wins
+    if violated.
     """
     if embeddings.size == 0:
         return embeddings, np.asarray(labels), np.asarray(recording_ids)
@@ -125,6 +122,10 @@ def evaluate_knn(
 ) -> dict:
     """Recording-level k-NN accuracy / macro-F1 / balanced accuracy.
 
+    Normalization happens AFTER recording-level aggregation so the
+    similarity is between normalized *recording* embeddings — a clearly
+    defined "cosine similarity of mean-pooled window embeddings".
+
     Returns a dict with keys ``val_knn_acc``, ``val_knn_macro_f1``,
     ``val_knn_balanced_acc``. Returns an empty dict when either split
     is empty (e.g. no labeled recordings available).
@@ -148,25 +149,23 @@ def evaluate_knn(
         ref_e = _safe_l2(ref_e)
         qry_e = _safe_l2(qry_e)
 
-    sims = qry_e @ ref_e.T  # (Q, R), cosine if L2-normalized
+    sims = qry_e @ ref_e.T  # cosine similarity of *recording* embeddings
     kk = int(min(max(k, 1), len(ref_e)))
     topk = np.argpartition(-sims, kth=kk - 1, axis=1)[:, :kk]
 
     preds = np.empty(len(qry_e), dtype=object)
     for i, idxs in enumerate(topk):
+        # Sort neighbors by descending similarity: determines both the
+        # ordering used to build the vote histogram and the tie-break
+        # (the tied class with the higher-similarity member wins).
+        sorted_idxs = sorted(idxs, key=lambda j: -sims[i, j])
         votes: dict = {}
-        for j in idxs:
-            votes[ref_y[j]] = votes.get(ref_y[j], 0) + 1
-        # Majority vote; deterministic tie-break = first-encountered class
-        # among the (already similarity-sorted via argpartition's order,
-        # which is not sorted — so fall back to the top-1 neighbor).
-        best_cls, best_votes = None, -1
-        for cls, v in votes.items():
-            if v > best_votes:
-                best_cls, best_votes = cls, v
-        if best_cls is None:
-            best_cls = ref_y[idxs[0]]
-        preds[i] = best_cls
+        for j in sorted_idxs:
+            cls = ref_y[j]
+            votes[cls] = votes.get(cls, 0) + 1
+        # max() on dict preserves insertion order on ties → earliest class
+        # (highest-similarity member) wins.
+        preds[i] = max(votes, key=lambda c: votes[c])
 
     y_true = np.asarray(qry_y)
     y_pred = np.asarray(preds)
