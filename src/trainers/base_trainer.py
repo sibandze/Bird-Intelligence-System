@@ -191,6 +191,12 @@ class BaseTrainer(ABC):
                 learning_rate_this_epoch = self.optimizer.param_groups[0]["lr"]
                 train_metrics = self._train_epoch(epoch)
                 val_metrics = self._validate_epoch(epoch)
+
+                # Callbacks (e.g. SSLKNNEvalCallback) may inject extra
+                # metrics (val_knn_acc, …) that _update_best / checkpointing
+                # / early stopping then see. Must run *before* _update_best.
+                self.cb_runner.on_validation_end(self, val_metrics)
+
                 self._update_best(val_metrics, epoch)
                 self._step_scheduler(val_metrics)
 
@@ -306,6 +312,10 @@ class BaseTrainer(ABC):
             parts.append(f"Val Win Acc (window): {_fmt(logs['val_window_acc'])}")
         if "val_contrastive_acc" in logs:
             parts.append(f"Val Cont Acc: {_fmt(logs['val_contrastive_acc'])}")
+        if "val_knn_acc" in logs:
+            parts.append(f"Val kNN Acc: {_fmt(logs['val_knn_acc'])}")
+        if "val_knn_macro_f1" in logs:
+            parts.append(f"Val kNN F1: {_fmt(logs['val_knn_macro_f1'])}")
 
         if not any(
             k in logs
@@ -314,6 +324,7 @@ class BaseTrainer(ABC):
                 "val_acc",
                 "val_window_acc",
                 "val_contrastive_acc",
+                "val_knn_acc",
             )
         ):
             parts.append("Val: N/A")
@@ -605,7 +616,10 @@ class BaseTrainer(ABC):
 
         if stepped and self.scheduler and self._scheduler_step_freq == "batch":
             count = self.trainer_state["scheduler_batch_step_count"]
-            if self._scheduler_max_batch_steps <= 0 or count < self._scheduler_max_batch_steps:
+            if (
+                self._scheduler_max_batch_steps <= 0
+                or count < self._scheduler_max_batch_steps
+            ):
                 self.scheduler.step()
                 self.trainer_state["scheduler_batch_step_count"] = count + 1
 
@@ -673,7 +687,10 @@ class BaseTrainer(ABC):
             self.scheduler.step(v)
         else:
             count = self.trainer_state["scheduler_epoch_step_count"]
-            if self._scheduler_max_epoch_steps > 0 and count >= self._scheduler_max_epoch_steps:
+            if (
+                self._scheduler_max_epoch_steps > 0
+                and count >= self._scheduler_max_epoch_steps
+            ):
                 return
             self.scheduler.step()
             self.trainer_state["scheduler_epoch_step_count"] = count + 1
