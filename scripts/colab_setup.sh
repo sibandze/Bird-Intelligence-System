@@ -2,7 +2,30 @@
 # scripts/colab_setup.sh
 set -euo pipefail
 
-SESSION="${1:-bis}"
+# --- Parse args: [SESSION] [GPU] [--no-gpu|--cpu] ---
+SESSION="bis"
+PREFERRED_GPU=""
+NO_GPU=false
+
+positional=()
+for arg in "$@"; do
+  case "$arg" in
+    --no-gpu|--cpu)
+      NO_GPU=true
+      ;;
+    --*)
+      echo "Unknown flag: $arg" >&2
+      exit 1
+      ;;
+    *)
+      positional+=("$arg")
+      ;;
+  esac
+done
+
+if [[ ${#positional[@]} -ge 1 ]]; then SESSION="${positional[0]}"; fi
+if [[ ${#positional[@]} -ge 2 ]]; then PREFERRED_GPU="${positional[1]}"; fi
+
 REPO_URL="https://github.com/sibandze/Bird-Intelligence-System.git"
 BRANCH="dev-unsupervised"
 REPO_DIR="/content/Bird-Intelligence-System"
@@ -11,40 +34,56 @@ REPO_DIR="/content/Bird-Intelligence-System"
 GPU_CANDIDATES=("T4" "L4" "A100" "V100")
 
 # If user passed a GPU as $2, try it first
-if [[ $# -ge 2 ]]; then
-  GPU_CANDIDATES=("$2" "${GPU_CANDIDATES[@]}")
+if [[ -n "$PREFERRED_GPU" ]]; then
+  GPU_CANDIDATES=("$PREFERRED_GPU" "${GPU_CANDIDATES[@]}")
 fi
 
-echo "=== Step 1: Provision VM (with fallback) ==="
+echo "=== Step 1: Provision VM ==="
 
 # Clean up any existing session with same name to avoid 412 TooManyAssignments
 colab stop -s "$SESSION" 2>/dev/null || true
 
 ASSIGNED_GPU=""
-for gpu in "${GPU_CANDIDATES[@]}"; do
-  echo "[colab] Trying accelerator: $gpu..."
-  if colab new -s "$SESSION" --gpu "$gpu" 2>&1; then
-    ASSIGNED_GPU="$gpu"
-    echo "[colab] Assigned $gpu"
-    break
-  else
-    echo "[colab] $gpu unavailable, trying next..."
-    colab stop -s "$SESSION" 2>/dev/null || true
-    sleep 2
-  fi
-done
 
-if [[ -z "$ASSIGNED_GPU" ]]; then
-  echo "[colab] All GPU types failed - falling back to CPU runtime"
-  if ! colab new -s "$SESSION" 2>&1; then
-    # Some colab-cli versions use --variant CPU or no flag
+if [[ "$NO_GPU" == true ]]; then
+  echo "[colab] --no-gpu set; requesting CPU-only runtime..."
+  if colab new -s "$SESSION" 2>&1; then
+    ASSIGNED_GPU="CPU"
+  else
+    # Some colab-cli versions need --variant CPU
     echo "[colab] Retrying CPU as --variant CPU..."
-    colab new -s "$SESSION" --variant CPU 2>&1 || {
-      echo "ERROR: Could not provision any runtime (GPU or CPU). Colab may be down."
+    if colab new -s "$SESSION" --variant CPU 2>&1; then
+      ASSIGNED_GPU="CPU"
+    else
+      echo "ERROR: Could not provision CPU runtime. Colab may be down."
       exit 1
-    }
+    fi
   fi
-  ASSIGNED_GPU="CPU"
+else
+  for gpu in "${GPU_CANDIDATES[@]}"; do
+    echo "[colab] Trying accelerator: $gpu..."
+    if colab new -s "$SESSION" --gpu "$gpu" 2>&1; then
+      ASSIGNED_GPU="$gpu"
+      echo "[colab] Assigned $gpu"
+      break
+    else
+      echo "[colab] $gpu unavailable, trying next..."
+      colab stop -s "$SESSION" 2>/dev/null || true
+      sleep 2
+    fi
+  done
+
+  if [[ -z "$ASSIGNED_GPU" ]]; then
+    echo "[colab] All GPU types failed - falling back to CPU runtime"
+    if ! colab new -s "$SESSION" 2>&1; then
+      echo "[colab] Retrying CPU as --variant CPU..."
+      colab new -s "$SESSION" --variant CPU 2>&1 || {
+        echo "ERROR: Could not provision any runtime (GPU or CPU). Colab may be down."
+        exit 1
+      }
+    fi
+    ASSIGNED_GPU="CPU"
+  fi
 fi
 
 echo "=== Step 2: Mount Google Drive ==="
