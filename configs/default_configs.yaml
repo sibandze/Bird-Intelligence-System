@@ -2,20 +2,12 @@
 # =============================================================================
 # Bird Intelligence System — Default Configuration
 # =============================================================================
-# Production defaults for every configurable value in the codebase.
+# Default values for every configurable setting in the codebase.
 #
 # Precedence (lowest → highest):
 #   1. This file                              (defaults)
 #   2. configs/config.yaml                    (user overrides)
 #   3. Per-run hyperparams (sweep / CLI / --quick)
-#
-# These are RECOMMENDED PRODUCTION VALUES, not fallbacks for old behavior.
-# Deviating for a specific experiment means overriding in configs/config.yaml,
-# not editing here.
-#
-# Fields marked [NEW] are not read by the code yet — reserved for the
-# remaining Phase 4–6 work. Their presence in this file documents the
-# intended default once wired; they currently have no effect.
 # =============================================================================
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -28,11 +20,13 @@ experiment:
   # Root directory for all experiment outputs.
   results_dir: "results"
 
-  # Training mode. "auto" infers from sweep name prefix ("ssl_") for
-  # suites, and defaults to "supervised" for single runs.
-  mode: "auto"            # supervised | ssl | auto
+  # Training mode.
+  # Options: supervised | ssl | auto
+  #   auto: infers from sweep name prefix ("ssl_") for suites,
+  #         defaults to "supervised" for single runs.
+  mode: "auto"
 
-  # Immutable base seed for a sweep. Per-run seed = base_seed + index - 1.
+  # Base seed for a sweep. Per-run seed = base_seed + index - 1.
   base_seed: 42
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -44,6 +38,10 @@ quick:
   patience: 2
   warmup_epochs: 0
   max_samples_per_class: 10
+  # Batch size for quick runs. Must be >= 2 (SimCLR / BN1d requirement);
+  # kept small so val splits on small quick datasets still yield batches
+  # under drop_last=True.
+  batch_size: 4
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Data loading
@@ -58,40 +56,48 @@ data:
   data_csv: "data/birds_voices.csv"
 
   # ── Label taxonomy ────────────────────────────────────────────────────
-  # raw_label_column: source CSV column. Preserved in output unchanged.
-  # label_column:     model label. Written once by run_pipeline, read
+  # raw_label_column: source CSV column, preserved in output unchanged.
+  # label_column:     model label, written by run_pipeline and read
   #                   everywhere downstream.
   raw_label_column: "scientific_name"
   label_column: "canonical_species"
 
-  # Run_pipeline reads this. If false, label_column mirrors raw_label_column.
+  # If false, label_column mirrors raw_label_column.
   # If true, label_column = canonical_species(raw_label_column).
   # Changing this requires a pipeline re-run.
   canonicalize_species: true
 
-  # ── Curated per experiment (read by experiment_runner only) ───────────
+  # ── Dataset curation (read by experiment_runner only) ─────────────────
   # Species with fewer recordings than this are dropped entirely.
-  # With a 20% val split, <5 recordings per species leaves <1 val sample.
   min_samples_per_species: 10
 
-  # If false, distill to num_classes × num_samples_per_class. If true,
-  # train on every species surviving min_samples_per_species.
+  # If false, distill to num_classes × num_samples_per_class.
+  # If true, train on every species surviving min_samples_per_species.
   full_dataset: true
   num_classes: 10
   num_samples_per_class: 50
 
   # ── Split ─────────────────────────────────────────────────────────────
-  # Split by INDIVIDUAL, not recording: recordings from the same
-  # bird/session always land in the same split, so val measures
-  # cross-individual generalization, not recording memorization.
+  # Split by individual (recordings from the same bird/session always
+  # land in the same split).
   split_by_individual: true
+  # Columns that together identify an individual.
   individual_id_columns: ["recordist", "date", "location"]
   val_fraction: 0.2
   test_fraction: 0.0
 
+  # Column identifying a single recording file, used by k-NN eval to
+  # mean-pool window embeddings per recording.
+  recording_id_column: "rc_id"
+
+  # Fallback recording-id column, used when `recording_id_column` is
+  # not present in the metadata CSV. `local_spectrogram_path` is unique
+  # per recording file (one path per rc_id).
+  recording_id_fallback_column: "local_spectrogram_path"
+
   # ── I/O ──────────────────────────────────────────────────────────────
-  # [NEW] np.load(..., mmap_mode="r") for lazy reads. Recommended when
-  # the dataset exceeds available RAM. Currently eager-loads.
+  # If true, np.load(..., mmap_mode="r") for lazy reads.
+  # If false, eager-load into RAM.
   mmap_spectrograms: true
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -106,10 +112,9 @@ audio:
   min_db: -80.0
   max_db: 0.0
 
-  # NOTE: segment_size (frames) is DERIVED by load_and_resolve_config:
+  # segment_size (frames) is derived by load_and_resolve_config:
   #   frames       = int(segment_seconds * sr / hop_length)
   #   segment_size = ceil(frames / patch_size) * patch_size
-  # Do not set segment_size here.
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Model
@@ -122,27 +127,23 @@ model:
   forward_expansion: 4
   dropout: 0.1
 
-  # ── LayerNorm placement ───────────────────────────────────────────────
-  # "pre" = Pre-LN (GPT-2 style, recommended). "post" = Post-LN.
-  # Pre-LN is stable at higher LR and requires less warmup. "post" is
-  # kept for ablation only.
+  # LayerNorm placement.
+  # Options: pre | post
+  #   pre:  Pre-LN (GPT-2 style).
+  #   post: Post-LN.
   norm_type: "pre"
 
-  # ── Initialization ────────────────────────────────────────────────────
-  # Uniform std for encoder + head Linear/LayerNorm init. null leaves the
-  # encoder at PyTorch's Kaiming default while head uses 0.02.
-  # 0.02 matches GPT-2 convention and is what the CLS token and
-  # positional embedding already use.
+  # Uniform std for encoder + head Linear/LayerNorm init.
+  # null: encoder uses PyTorch's Kaiming default, head uses 0.02.
   init_std: 0.02
 
-  # ── Optional regularizers ─────────────────────────────────────────────
-  # [NEW] Stochastic depth probability (per-block droppath). 0.0 = off.
+  # Stochastic depth probability (per-block droppath). 0.0 = off.
   stochastic_depth: 0.0
 
-  # ── Pretrained backbone ───────────────────────────────────────────────
-  # [NEW] Reserved for Phase 4 (AST / BEATs / wav2vec2 fine-tune).
+  # Pretrained backbone fine-tune.
   use_pretrained_backbone: false
-  pretrained_backbone_name: null   # e.g. "AST", "BEATs", "wav2vec2"
+  # Options: null | "AST" | "BEATs" | "wav2vec2"
+  pretrained_backbone_name: null
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Training
@@ -151,30 +152,26 @@ training:
   batch_size: 32
   epochs: 500
   learning_rate: 3.0e-4
-  device: "cuda"          # cuda | cpu | mps
+  # Options: cuda | cpu | mps
+  device: "cuda"
   num_workers: 2
 
   # ── Regularization ────────────────────────────────────────────────────
-  # weight_decay applies to Linear weights only. LayerNorm weights and all
-  # biases are excluded from decay (param-group split in _setup_optimizer).
+  # Applied to Linear weights only; LayerNorm weights and biases are
+  # excluded from decay.
   weight_decay: 0.05
-  # Label smoothing caps overconfidence. Val loss drops substantially
-  # with this on; accuracy gains are independent — track macro-F1.
+  # Label smoothing for cross-entropy.
   label_smoothing: 0.1
   gradient_clip: 1.0
 
   # ── Early stopping ────────────────────────────────────────────────────
-  # Patience is counted against the smoothed metric when
-  # smoothing_window > 1, so it reflects real plateau length not noise.
+  # Patience (in epochs) is counted against the smoothed metric.
   patience: 50
   # EMA window over the monitored metric. 1 = no smoothing.
   smoothing_window: 3
-  # Minimum absolute improvement to reset patience. Sub-threshold
-  # fluctuations no longer masquerade as improvements.
+  # Minimum absolute improvement to reset patience.
   min_delta: 0.001
-  # Patience may exhaust at any epoch, but the stop is deferred until
-  # the LR drops below this threshold. Prevents premature stops during
-  # the high-LR plateau of the cosine. null = no gate.
+  # Defer stop until LR drops below this threshold. null = no gate.
   early_stop_below_lr: 3.0e-5
 
   # ── Compilation ───────────────────────────────────────────────────────
@@ -186,11 +183,12 @@ training:
     use_bfloat16: false
 
   # ── Scheduler ─────────────────────────────────────────────────────────
-  scheduler_type: "cosine"   # constant | cosine | linear_decay | cosine_warm_restarts | reduce_on_plateau | one_cycle
+  # Options: constant | cosine | linear_decay | cosine_warm_restarts
+  #          | reduce_on_plateau | one_cycle
+  scheduler_type: "cosine"
   warmup_epochs: 5
   min_lr: 1.0e-6
   # Horizon of the schedule in epochs. null = defaults to training.epochs.
-  # 150 completes the cosine by epoch 150; epochs 151–500 run at min_lr.
   t_max: 150
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -213,18 +211,15 @@ acoustic_augmentation:
 # Windowing / temporal sampling
 # ─────────────────────────────────────────────────────────────────────────────
 window:
-  # sliding  | random | queue | center
+  # Options: sliding | random | queue | center
   #   queue:   per-recording shuffled cycle; full coverage per cycle.
-  #            Stateless + deterministic. Recommended for training.
   #   random:  i.i.d. random window per recording (may repeat).
-  #   sliding: deterministic cyclic; batch composition correlated with
-  #            temporal position across recordings.
+  #   sliding: deterministic cyclic.
   #   center:  deterministic center (eval only).
   strategy: "queue"
   # Frames between start positions when enumerating a recording's windows.
   stride: 256
-  # Windows drawn per recording per epoch. min(n_per_epoch, W) is used,
-  # so short recordings gracefully yield the whole recording.
+  # Windows drawn per recording per epoch; min(n_per_epoch, W) is used.
   n_per_epoch: 4
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -244,3 +239,36 @@ ssl:
   temperature: 0.07
   projection_dim: 128
   projection_hidden_dim: 256
+
+  # ── Recording-level k-NN evaluation ────────────────────────────────────
+  # Runs only when species labels are available.
+  knn_eval:
+    enabled: true
+
+    # Evaluation frequency (epochs) and neighbor count.
+    every_n_epochs: 5
+    k: 20
+
+    # Window sampling per recording.
+    # Options: sliding | uniform | center
+    #   sliding: full coverage (baseline).
+    #   uniform: N evenly-spaced windows per recording (fast).
+    #   center:  1 window (fastest; not recommended for birdsong).
+    window_strategy: "uniform"
+
+    # Number of windows per recording for window_strategy="uniform"
+    # when adaptive=False.
+    windows_per_recording: 5
+
+    # Adaptive budget: scales window count with recording duration.
+    #   budget = clip(ceil(duration_seconds / spacing),
+    #                 min_windows, max_windows)
+    adaptive: false
+    adaptive_min_windows: 3
+    adaptive_max_windows: 20
+    adaptive_max_spacing_seconds: 10.0
+
+    # Pooling across window embeddings within a recording.
+    # Options: mean | max
+    # (L2 normalization is applied after pooling, in knn.py.)
+    aggregation: "mean"
