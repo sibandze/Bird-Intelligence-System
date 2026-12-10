@@ -106,3 +106,95 @@ def _ssl_dual_view_collate(batch):
 simclr_collate_fn = _ssl_dual_view_collate
 byol_collate_fn = _ssl_dual_view_collate
 moco_collate_fn = _ssl_dual_view_collate
+
+
+# ---------------------------------------------------------------------
+# k-NN Evaluation Dataset (single-view, unaugmented, labeled)
+# ---------------------------------------------------------------------
+
+
+class SimCLREvalDataset(BaseSpectrogramDataset):
+    """Single-view, unaugmented dataset for recording-level k-NN eval.
+
+    Yields ``(x, y, rc_id)`` per window. The caller is expected to pass a
+    ``df`` already filtered to rows with non-null labels (and — for the
+    val split — to species present in the reference/train split).
+
+    Label and recording-id extraction
+    ---------------------------------
+    By default we try, in order, per window:
+
+      1. ``getattr(window, field_name)`` — if ``WindowIndex`` carries
+         the source df row's fields as attributes (e.g. ``window.species``,
+         ``window.rc_id``).
+      2. ``window[field_name]`` — if the window is a dict-like.
+      3. ``self.df.iloc[window.row_idx][field_name]`` — if the window
+         exposes a positional ``row_idx`` into ``df``.
+
+    If your ``WindowIndex`` layout does not match any of the above, pass
+    ``label_getter`` / ``recording_id_getter`` (each a callable that
+    takes the window and returns the field value).
+    """
+
+    def __init__(
+        self,
+        label_column: str = "species",
+        recording_id_column: str = "rc_id",
+        label_getter=None,
+        recording_id_getter=None,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.label_column = label_column
+        self.recording_id_column = recording_id_column
+        # `self.df` is set by BaseSpectrogramDataset.__init__ from `df` kwarg.
+        self._label_getter = label_getter or (
+            lambda w: self._extract_field(w, label_column)
+        )
+        self._rid_getter = recording_id_getter or (
+            lambda w: self._extract_field(w, recording_id_column)
+        )
+
+    def _extract_field(self, window, field_name: str):
+        # 1. attribute access (most common for namedtuple/dataclass windows)
+        if hasattr(window, field_name):
+            return getattr(window, field_name)
+        # 2. dict-style
+        try:
+            if field_name in window:  # type: ignore[operator]
+                return window[field_name]  # type: ignore[index]
+        except (TypeError, KeyError):
+            pass
+        # 3. positional row_idx fallback into the (pre-filtered) df
+        row_idx = getattr(window, "row_idx", None)
+        if row_idx is None:
+            row_idx = getattr(window, "idx", None)
+        if row_idx is not None and hasattr(self, "df"):
+            return self.df.iloc[int(row_idx)][field_name]
+        raise KeyError(
+            f"SimCLREvalDataset: cannot extract {field_name!r} from window "
+            f"{type(window).__name__}. Provide label_getter/recording_id_getter "
+            f"matching your WindowIndex schema."
+        )
+
+    def __getitem__(self, idx: int):
+        window = self.windows[idx]
+        x = self._extract_window_tensor(window)
+        y = self._label_getter(window)
+        rc_id = self._rid_getter(window)
+        return x, y, rc_id
+
+
+def simclr_eval_collate_fn(batch):
+    """Collate for ``SimCLREvalDataset``.
+
+    Input:  [(x, y, rc_id), ...]
+    Output: (x_batch [B, 1, F, T], y_batch list, rc_id_batch list)
+
+    Labels and recording ids stay as Python lists rather than tensors so
+    they can carry arbitrary hashables (strings, numpy scalars, …). The
+    k-NN evaluation converts them to arrays with ``np.asarray``.
+    """
+    xs, ys, rids = zip(*batch)
+    x = torch.stack(xs, dim=0)
+    return x, list(ys), list(rids)
