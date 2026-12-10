@@ -42,20 +42,23 @@ class SimCLRExperimentTrainer(BaseTrainer):
     — saved as the raw ``Encoder.state_dict()`` — loads directly into a
     supervised model for fine-tuning or linear probing.
 
+    All hyperparameters come from ``config``; this file carries no inline
+    defaults. Missing keys raise ``KeyError`` — fail fast on config drift
+    rather than silently guessing.
+
     k-NN monitoring
     ---------------
-    When the training dataframe exposes species labels, ``get_dataloaders``
-    builds two additional unaugmented loaders (reference / query) and
-    upgrades ``best_monitor`` from ``val_loss`` (min) to ``val_knn_acc``
-    (max) before ``cb_runner.on_train_begin`` fires. When no labels are
-    available, k-NN is disabled and monitoring stays on ``val_loss``.
+    When ``ssl.knn_eval.enabled`` is true and the dataframe exposes
+    species labels, ``get_dataloaders`` builds two additional unaugmented
+    loaders (reference / query) and upgrades ``best_monitor`` from
+    ``val_loss`` (min) to ``val_knn_acc`` (max) before
+    ``cb_runner.on_train_begin`` fires.
     """
 
     def __init__(self, config, run_dir, callbacks=None):
-        # Provisional monitor; may be upgraded in get_dataloaders().
         self.best_monitor = "val_loss"
         self.best_mode = "min"
-        self._user_callbacks = callbacks  # remember to avoid clobbering
+        self._user_callbacks = callbacks
         self.best_val_loss: Optional[float] = None
         super().__init__(config, run_dir, callbacks)
         self.trainer_state["objective"] = "simclr"
@@ -69,8 +72,8 @@ class SimCLRExperimentTrainer(BaseTrainer):
                 monitor=self.best_monitor,
                 mode=self.best_mode,
                 patience=self.config["training"]["patience"],
-                min_delta=self.config["training"].get("min_delta", 0.0),
-                below_lr=self.config["training"].get("early_stop_below_lr"),
+                min_delta=self.config["training"]["min_delta"],
+                below_lr=self.config["training"]["early_stop_below_lr"],
             ),
             JSONLoggerCallback(self.run_dir),
             PlotMetricsCallback(self.run_dir),
@@ -94,9 +97,9 @@ class SimCLRExperimentTrainer(BaseTrainer):
         window_config = self.config["window"]
         seed = self.config["experiment"]["seed"]
         data_cfg = self.config["data"]
-        ssl_cfg = self.config["ssl"]
+        knn_cfg = self.config["ssl"]["knn_eval"]
 
-        # ── Must: batch size >= 2 (NT-Xent needs a negative; BN1d needs B>1)
+        # ── batch size guard (SimCLR / BatchNorm1d) ────────────────────
         if (
             isinstance(batch_size, bool)
             or not isinstance(batch_size, int)
@@ -116,7 +119,9 @@ class SimCLRExperimentTrainer(BaseTrainer):
 
         n_rows = len(df)
         if n_rows < batch_size:
-            raise ValueError(f"Dataset has {n_rows} rows < batch_size={batch_size}.")
+            raise ValueError(
+                f"Dataset has {n_rows} rows < batch_size={batch_size}."
+            )
 
         train_df, val_df = train_test_split(
             df, test_size=val_fraction, random_state=seed
@@ -125,9 +130,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
         if len(train_df) < batch_size:
             raise ValueError(
                 f"train split has {len(train_df)} rows < batch_size="
-                f"{batch_size}; drop_last=True would yield zero batches. "
-                f"Lower training.batch_size, raise data.val_fraction, "
-                f"or increase dataset size."
+                f"{batch_size}; drop_last=True would yield zero batches."
             )
         if len(val_df) < batch_size:
             raise ValueError(
@@ -136,7 +139,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
                 f"Lower training.batch_size or raise data.val_fraction."
             )
 
-        # ── SSL training / val datasets (all rows, paired augmentation) ─
+        # ── SimCLR train/val datasets (paired augmentation, all rows) ──
         train_dataset = SimCLRDataset(
             df=train_df,
             segment_size=segment_size,
@@ -145,7 +148,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
             train=True,
             apply_augmentation=True,
             window_config=window_config,
-            acoustic_aug_config=self.config.get("acoustic_augmentation", {}),
+            acoustic_aug_config=self.config["acoustic_augmentation"],
             spec_aug_config=self._get_augmentation_config(),
         )
         val_dataset = SimCLRDataset(
@@ -156,7 +159,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
             train=False,
             apply_augmentation=True,
             window_config={"strategy": "sliding", "stride": segment_size},
-            acoustic_aug_config=self.config.get("acoustic_augmentation", {}),
+            acoustic_aug_config=self.config["acoustic_augmentation"],
             spec_aug_config=self._get_augmentation_config(),
         )
 
@@ -167,10 +170,6 @@ class SimCLRExperimentTrainer(BaseTrainer):
             persistent_workers=num_workers > 0,
             collate_fn=simclr_collate_fn,
         )
-        # drop_last=True on BOTH loaders:
-        #   * train – prevents a trailing B=1 batch (BN1d crash, zero neg)
-        #   * val   – prevents a trailing B=1 batch where NT-Xent
-        #             degenerates to loss=0, acc=1 (inflated metric)
         self.train_loader = DataLoader(
             train_dataset, shuffle=True, drop_last=True, **loader_kw
         )
@@ -178,62 +177,83 @@ class SimCLRExperimentTrainer(BaseTrainer):
             val_dataset, shuffle=False, drop_last=True, **loader_kw
         )
 
-        # ── k-NN eval loaders (labels only, unaugmented, single-view) ──
+        # ── k-NN eval loaders ──────────────────────────────────────────
+        knn_enabled = bool(knn_cfg["enabled"])
         label_col = data_cfg["label_column"]
         recording_col = data_cfg["recording_id_column"]
-        if recording_col not in df.columns and "local_spectrogram_path" in df.columns:
-            logger.info(
-                "SSL: data.recording_id_column=%r not in df; falling back to "
-                "'local_spectrogram_path' as the recording id.",
-                recording_col,
-            )
-            recording_col = "local_spectrogram_path"
+        fallback_col = data_cfg["recording_id_fallback_column"]
 
-        has_labels = label_col in df.columns and df[label_col].notna().any()
+        if recording_col not in df.columns and fallback_col in df.columns:
+            logger.info(
+                "SSL: recording_id_column=%r not in df; falling back to %r.",
+                recording_col,
+                fallback_col,
+            )
+            recording_col = fallback_col
+
+        has_labels = (
+            knn_enabled
+            and label_col in df.columns
+            and df[label_col].notna().any()
+        )
         has_recording_ids = recording_col in df.columns
 
         self.train_eval_loader = None
         self.val_eval_loader = None
 
-        if has_labels and has_recording_ids:
-            train_eval_df = train_df[train_df[label_col].notna()].reset_index(drop=True)
-            val_eval_df = val_df[val_df[label_col].notna()].reset_index(drop=True)
+        if knn_enabled and has_labels and has_recording_ids:
+            train_eval_df = train_df[
+                train_df[label_col].notna()
+            ].reset_index(drop=True)
+            val_eval_df = val_df[
+                val_df[label_col].notna()
+            ].reset_index(drop=True)
 
-            # Drop val species not present in train (k-NN cannot predict
-            # classes with no reference; those rows only deflate accuracy).
             train_species = set(train_eval_df[label_col].unique())
             val_eval_df = val_eval_df[
                 val_eval_df[label_col].isin(train_species)
             ].reset_index(drop=True)
 
             if len(train_eval_df) > 0 and len(val_eval_df) > 0:
-                eval_window_config = {
-                    "strategy": "sliding",
-                    "stride": segment_size,
-                }
-                train_eval_ds = SimCLREvalDataset(
-                    df=train_eval_df,
+                agg = knn_cfg["aggregation"]
+                if agg != "mean":
+                    raise ValueError(
+                        f"ssl.knn_eval.aggregation only supports 'mean' "
+                        f"currently; got {agg!r}"
+                    )
+
+                window_strategy = knn_cfg["window_strategy"]
+                eval_dataset_kwargs = dict(
                     segment_size=segment_size,
                     min_db=self.config["audio"]["min_db"],
                     max_db=self.config["audio"]["max_db"],
                     train=False,
-                    window_config=eval_window_config,
                     label_column=label_col,
                     recording_id_column=recording_col,
+                    window_strategy=window_strategy,
+                    windows_per_recording=int(knn_cfg["windows_per_recording"]),
+                    adaptive=bool(knn_cfg["adaptive"]),
+                    adaptive_min_windows=int(knn_cfg["adaptive_min_windows"]),
+                    adaptive_max_windows=int(knn_cfg["adaptive_max_windows"]),
+                    adaptive_max_spacing_seconds=float(
+                        knn_cfg["adaptive_max_spacing_seconds"]
+                    ),
+                    frames_per_second=(
+                        float(self.config["audio"]["sr"])
+                        / float(self.config["audio"]["hop_length"])
+                    ),
+                )
+
+                train_eval_ds = SimCLREvalDataset(
+                    df=train_eval_df, **eval_dataset_kwargs
                 )
                 val_eval_ds = SimCLREvalDataset(
-                    df=val_eval_df,
-                    segment_size=segment_size,
-                    min_db=self.config["audio"]["min_db"],
-                    max_db=self.config["audio"]["max_db"],
-                    train=False,
-                    window_config=eval_window_config,
-                    label_column=label_col,
-                    recording_id_column=recording_col,
+                    df=val_eval_df, **eval_dataset_kwargs
                 )
+
                 eval_loader_kw = dict(
                     batch_size=batch_size,
-                    num_workers=0,  # infrequent + short-lived; avoid worker churn
+                    num_workers=0,
                     pin_memory=(self.device.type == "cuda"),
                     collate_fn=simclr_eval_collate_fn,
                 )
@@ -244,10 +264,13 @@ class SimCLRExperimentTrainer(BaseTrainer):
                     val_eval_ds, shuffle=False, drop_last=False, **eval_loader_kw
                 )
                 logger.info(
-                    "SimCLR k-NN eval: %d train-eval windows, %d val-eval "
-                    "windows, %d reference species",
+                    "SimCLR k-NN eval: train=%d val=%d windows "
+                    "(strategy=%s, %d recs ref / %d recs query, %d ref species)",
                     len(train_eval_ds),
                     len(val_eval_ds),
+                    window_strategy,
+                    train_eval_df[recording_col].nunique(),
+                    val_eval_df[recording_col].nunique(),
                     len(train_species),
                 )
             else:
@@ -258,22 +281,26 @@ class SimCLRExperimentTrainer(BaseTrainer):
                     len(val_eval_df),
                 )
         else:
-            if label_col not in df.columns:
+            if not knn_enabled:
+                reason = "ssl.knn_eval.enabled=False"
+            elif label_col not in df.columns:
                 reason = f"label_column={label_col!r} absent from df"
             elif not has_labels:
                 reason = f"no non-null labels in {label_col!r}"
             else:
                 reason = f"recording_id_column={recording_col!r} absent from df"
-            logger.info("SimCLR: k-NN eval disabled (%s); monitoring val_loss.", reason)
+            logger.info(
+                "SimCLR: k-NN eval disabled (%s); monitoring val_loss.", reason
+            )
 
-        # ── Upgrade best-monitor & rebuild callbacks if k-NN is available ─
+        # ── Upgrade monitor & rebuild callbacks if k-NN is available ───
         if self._user_callbacks is None and self.val_eval_loader is not None:
             self.best_monitor = "val_knn_acc"
             self.best_mode = "max"
 
             epochs = int(self.config["training"]["epochs"])
-            knn_k = int(ssl_cfg["knn_k"])
-            every_n = int(ssl_cfg["knn_eval_every_n_epochs"])
+            knn_k = int(knn_cfg["k"])
+            every_n = int(knn_cfg["every_n_epochs"])
 
             base_cbs = self._get_default_callbacks()  # picks up new monitor
             base_cbs.append(
@@ -288,9 +315,10 @@ class SimCLRExperimentTrainer(BaseTrainer):
             self.cb_runner = CallbackRunner(base_cbs)
             logger.info(
                 "SimCLR: best_monitor upgraded to 'val_knn_acc' (max); "
-                "k=%d, every_n_epochs=%d",
+                "k=%d, every_n_epochs=%d, strategy=%s",
                 knn_k,
                 every_n,
+                knn_cfg["window_strategy"],
             )
 
     # ------------------------------------------------------------------ #
@@ -354,12 +382,13 @@ class SimCLRExperimentTrainer(BaseTrainer):
         print(f"    Temperature: {self.model.temperature}")
         print(f"    Encoder:     PooledTransformerEncoder (transferable)")
         if self.train_eval_loader is not None and self.val_eval_loader is not None:
+            knn_cfg = self.config["ssl"]["knn_eval"]
             print(
                 f"    kNN eval:    train={len(self.train_eval_loader.dataset)} "
                 f"val={len(self.val_eval_loader.dataset)} windows "
-                f"(monitor={self.best_monitor}, "
-                f"k={self.config['ssl']['knn_k']}, "
-                f"every={self.config['ssl']['knn_eval_every_n_epochs']})"
+                f"(monitor={self.best_monitor}, k={knn_cfg['k']}, "
+                f"every={knn_cfg['every_n_epochs']}, "
+                f"strategy={knn_cfg['window_strategy']})"
             )
         else:
             print(f"    kNN eval:    disabled (monitor={self.best_monitor})")
@@ -443,8 +472,6 @@ class SimCLRExperimentTrainer(BaseTrainer):
         n = max(total_samples, 1)
         val_loss = loss_total / n
 
-        # Track best val_loss independently of self.best_metric_value,
-        # since best_monitor may be val_knn_acc.
         if self.best_val_loss is None or val_loss < self.best_val_loss:
             self.best_val_loss = val_loss
 
@@ -473,6 +500,8 @@ class SimCLRExperimentTrainer(BaseTrainer):
             "best_val_knn_acc": best_val_knn_acc,
             "val_knn_acc": self._last_val_metrics.get("val_knn_acc"),
             "val_knn_macro_f1": self._last_val_metrics.get("val_knn_macro_f1"),
-            "val_knn_balanced_acc": self._last_val_metrics.get("val_knn_balanced_acc"),
+            "val_knn_balanced_acc": self._last_val_metrics.get(
+                "val_knn_balanced_acc"
+            ),
             "best_epoch": self.best_epoch,
         }
