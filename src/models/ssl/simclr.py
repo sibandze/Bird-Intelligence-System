@@ -4,7 +4,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.models.encoders import CNNEncoder
 from src.models.heads import ProjectionHead
 
 
@@ -25,39 +24,47 @@ class SimCLR(nn.Module):
 
     def __init__(
         self,
-        encoder: nn.Module = None,
+        encoder: nn.Module,
         projection: nn.Module = None,
         temperature: float = 0.07,
-        **encoder_kwargs,
     ):
         """
         Args:
-            encoder: Pre-built encoder (if None, creates CNNEncoder)
-            projection: Pre-built projection head (if None, creates ProjectionHead)
+            encoder: Pre-built encoder exposing ``get_output_dim()``. Must
+                produce a ``(B, embed_dim)`` tensor from ``(B, 1, F, T)``
+                input (e.g. ``PooledTransformerEncoder``).
+            projection: Pre-built projection head. If ``None``, a
+                ``ProjectionHead`` is built from ``encoder.get_output_dim()``
+                with defaults (hidden=256, out=128).
             temperature: Temperature parameter τ for NT-Xent loss
                          Lower τ → harder assignments, higher τ → softer
                          Typical range: 0.05 - 0.5
-            **encoder_kwargs: Arguments for CNNEncoder if encoder is None
         """
         super().__init__()
 
         if encoder is None:
-            encoder = CNNEncoder(**encoder_kwargs)
-
-        if projection is None:
-            encoder_dim = (
-                encoder.get_output_dim()
-                if hasattr(encoder, "get_output_dim")
-                else encoder_kwargs.get("embed_dim", 512)
-            )
-            projection = ProjectionHead(
-                input_dim=encoder_dim,
-                hidden_dim=256,
-                output_dim=128,
+            raise ValueError(
+                "SimCLR requires a pre-built encoder (e.g. "
+                "PooledTransformerEncoder wrapping src.models.encoder.Encoder). "
+                "There is no default CNNEncoder fallback in this codebase."
             )
 
         self.encoder = encoder
+
+        if projection is None:
+            if not hasattr(encoder, "get_output_dim"):
+                raise ValueError(
+                    "projection=None requires encoder.get_output_dim(); "
+                    f"{type(encoder).__name__} does not implement it. "
+                    "Pass a projection explicitly."
+                )
+            projection = ProjectionHead(
+                input_dim=encoder.get_output_dim(),
+                hidden_dim=256,
+                output_dim=128,
+            )
         self.projection = projection
+
         self.temperature = temperature
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
