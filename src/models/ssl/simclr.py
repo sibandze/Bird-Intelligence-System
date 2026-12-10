@@ -194,7 +194,27 @@ class SimCLR(nn.Module):
         Returns:
             loss: NT-Xent loss
             accuracy: Positive pair retrieval accuracy (for monitoring)
+
+        Raises:
+            ValueError: if the batch is too small (B < 2), because
+                NT-Xent requires at least one negative per positive and
+                ProjectionHead uses BatchNorm1d (crashes at B=1). Also
+                raised if x1 and x2 shapes mismatch.
         """
+        # ── Step 1: batch/shape guards ────────────────────────────────
+        if x1.shape != x2.shape:
+            raise ValueError(
+                f"SimCLR.training_step: x1 and x2 must have matching shapes; "
+                f"got {tuple(x1.shape)} vs {tuple(x2.shape)}."
+            )
+        if x1.size(0) < 2:
+            raise ValueError(
+                f"SimCLR.training_step: batch size must be >= 2 for NT-Xent "
+                f"(requires at least one negative per positive) and for "
+                f"ProjectionHead's BatchNorm1d; got B={x1.size(0)}. "
+                f"Ensure DataLoader(drop_last=True) and batch_size>=2."
+            )
+
         # Forward pass with normalization
         z1 = self.forward(x1)  # [B, proj_dim], normalized
         z2 = self.forward(x2)  # [B, proj_dim], normalized
