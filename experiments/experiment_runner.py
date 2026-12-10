@@ -624,14 +624,25 @@ class ExperimentManager:
             f"1. Review `results.csv` for aggregate metrics across all runs\n"
             f"2. Inspect individual `run_XXXX_*/` directories for:\n"
             f"   - `config.yaml` - exact hyperparameters used\n"
-            f"   - `label_mappings.json` - class name to index mapping\n"
             f"   - `checkpoint_best.pth` - trained model checkpoint\n"
             f"   - `training_metrics.json` - epoch-by-epoch training logs\n"
         )
 
         if mode == "ssl":
             summary += (
-                f"   - `checkpoint_best.pth` - encoder-only weights (projection head excluded)\n"
+                f"   - `checkpoint_best.pth` - encoder-only weights (projection head excluded).\n"
+                f"     Selected by `best_monitor` in the run config (`val_knn_acc` when labels\n"
+                f"     were available, otherwise `val_loss`).\n"
+                f"   - `best_model.pth` - same encoder weights, saved for linear-probe loading\n"
+                f"\n"
+                f"## Notes on SSL best-model selection\n"
+                f"\n"
+                f"When k-NN evaluation is enabled, `best_epoch` / `best_metric_value`\n"
+                f"refer to **k-NN accuracy**, not val loss. `best_val_loss` in the\n"
+                f"results table is tracked independently and may come from a\n"
+                f"different epoch than `best_epoch`. Both are reported so you can\n"
+                f"compare representation quality (k-NN) against contrastive-loss\n"
+                f"stability (val loss).\n"
                 f"\n"
                 f"## Next Steps\n"
                 f"\n"
@@ -641,6 +652,7 @@ class ExperimentManager:
             )
         else:
             summary += (
+                f"   - `label_mappings.json` - class name to index mapping\n"
                 f"   - `evaluation_metrics.json` - final test metrics\n"
                 f"   - `confusion_matrix.png` - confusion matrix visualization\n"
                 f"\n"
