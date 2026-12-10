@@ -39,6 +39,8 @@ from src.trainers import SimCLRExperimentTrainer
 # Which suites are SSL vs supervised (by naming convention)
 SSL_SUITE_PREFIXES = ("ssl_",)
 
+_VALID_MODES = frozenset({"ssl", "supervised", "auto"})
+
 
 def is_ssl_suite(sweep_name: str) -> bool:
     """Check if a sweep suite name indicates SSL training."""
@@ -75,8 +77,7 @@ class ExperimentManager:
                 ``experiment.base_seed``.
             quick: If True, smoke-test mode. Overrides training hyperparams
                 and data sampling with values from the ``quick`` config
-                section (``epochs``, ``patience``, ``warmup_epochs``,
-                ``max_samples_per_class``).
+                section.
         """
         # ── Load config first (needed to resolve remaining args) ────────
         if base_config_path is None:
@@ -100,6 +101,13 @@ class ExperimentManager:
         self.results_dir.mkdir(exist_ok=True, parents=True)
 
         self.mode = mode if mode is not None else exp_cfg["mode"]
+        # Fail fast on bad mode — a typo would otherwise reach
+        # run_experiment() and silently default to supervised.
+        if self.mode not in _VALID_MODES:
+            raise ValueError(
+                f"mode must be one of {sorted(_VALID_MODES)}, " f"got {self.mode!r}"
+            )
+
         self.base_seed = seed if seed is not None else exp_cfg["base_seed"]
         self.seed = self.base_seed
         self.quick = quick
@@ -109,7 +117,8 @@ class ExperimentManager:
             print(
                 f"⚡ QUICK MODE: forcing {q['epochs']} epochs, "
                 f"patience={q['patience']}, "
-                f"warmup_epochs={q['warmup_epochs']} "
+                f"warmup_epochs={q['warmup_epochs']}, "
+                f"batch_size={q['batch_size']} "
                 f"+ max {q['max_samples_per_class']} samples per class"
             )
 
@@ -140,11 +149,24 @@ class ExperimentManager:
         ``mode == "ssl"``. SSL is label-free — more recordings, including
         rare species, is strictly better for representation learning.
 
+        Quick mode
+        ----------
+        For SSL, the cap is **label-independent**: a uniform random
+        subsample. This works even when ``label_column`` is missing from
+        the CSV or contains NaN, whereas a groupby-based cap would crash
+        or silently drop unlabeled rows. Supervised keeps the balanced
+        groupby cap (labels are required for supervised anyway).
+
         Args:
             mode: ``"supervised"`` or ``"ssl"``.
         """
         if self.df is not None:
             return self.df
+
+        if mode not in {"supervised", "ssl"}:
+            raise ValueError(
+                f"load_data: mode must be 'supervised' or 'ssl', got {mode!r}"
+            )
 
         self.set_seed(self.base_seed)
 
@@ -159,12 +181,21 @@ class ExperimentManager:
 
         data_cfg = self.base_config["data"]
         label_col = data_cfg["label_column"]
+
+        # ── Label column check (mode-aware) ────────────────────────────
+        # Supervised hard-requires labels. SSL only requires the column
+        # for k-NN eval — training is label-free, so proceed if absent.
         if label_col not in full_df.columns:
-            raise KeyError(
-                f"Label column {label_col!r} missing from {csv_path}. "
-                f"This usually means the metadata CSV predates the "
-                f"canonicalization step. Re-run the pipeline:\n"
-                f"  python pipeline/pipeline_runner.py"
+            if mode == "supervised":
+                raise KeyError(
+                    f"Label column {label_col!r} missing from {csv_path}. "
+                    f"This usually means the metadata CSV predates the "
+                    f"canonicalization step. Re-run the pipeline:\n"
+                    f"  python pipeline/pipeline_runner.py"
+                )
+            print(
+                f"ℹ️  Label column {label_col!r} missing from CSV; "
+                f"SSL training will proceed unlabeled (k-NN eval disabled)."
             )
 
         # ── Filter long-tail species (supervised only) ─────────────────
@@ -193,23 +224,38 @@ class ExperimentManager:
                 "Check data.min_samples_per_species."
             )
 
-        # ── Quick mode: cap samples per class (same for both modes) ────
+        # ── Quick mode cap ─────────────────────────────────────────────
         if self.quick:
             q = self.base_config["quick"]
             max_per = q["max_samples_per_class"]
-            n_classes = full_df[label_col].nunique()
-            print(
-                f"⚡ Quick mode: sampling up to {max_per} per class "
-                f"across {n_classes} classes"
-            )
-            sampled_dfs = [
-                g.sample(n=min(max_per, len(g)), random_state=self.base_seed)
-                for _, g in full_df.groupby(label_col)
-            ]
-            self.df = pd.concat(sampled_dfs, ignore_index=True)
-            self.df = self.df.sample(frac=1, random_state=self.base_seed).reset_index(
-                drop=True
-            )
+
+            if mode == "ssl" and label_col not in full_df.columns:
+                # True label-free path: uniform random cap.
+                n_cap = max_per * int(data_cfg["num_classes"])
+                print(
+                    f"⚡ Quick mode (SSL, no labels): sampling "
+                    f"{min(len(full_df), n_cap)} / {len(full_df)} recordings"
+                )
+                self.df = full_df.sample(
+                    n=min(len(full_df), n_cap),
+                    random_state=self.base_seed,
+                ).reset_index(drop=True)
+            else:
+                # Balanced per-class cap (works for supervised and
+                # labeled SSL alike).
+                n_classes = full_df[label_col].nunique()
+                print(
+                    f"⚡ Quick mode: sampling up to {max_per} per class "
+                    f"across {n_classes} classes"
+                )
+                sampled_dfs = [
+                    g.sample(n=min(max_per, len(g)), random_state=self.base_seed)
+                    for _, g in full_df.groupby(label_col)
+                ]
+                self.df = pd.concat(sampled_dfs, ignore_index=True)
+                self.df = self.df.sample(
+                    frac=1, random_state=self.base_seed
+                ).reset_index(drop=True)
             print(f"✓ Quick dataset: {len(self.df)} samples")
             return self.df
 
@@ -282,15 +328,17 @@ class ExperimentManager:
         """Determine training mode for a given sweep.
 
         Single source of truth for mode resolution. ``main()`` and
-        ``run_experiment()`` must both go through here — do not
-        re-implement the decision inline.
+        ``run_experiment()`` must both go through here.
 
         Args:
-            sweep_name: Suite/sweep name, or ``None`` for a single run
-                (no suite). ``None`` + ``mode="auto"`` defaults to
-                ``"supervised"`` — there is no suite name to infer from.
+            sweep_name: Suite/sweep name, or ``None`` for a single run.
         """
         if self.mode != "auto":
+            if self.mode not in {"ssl", "supervised"}:
+                raise ValueError(
+                    f"_resolve_mode: unexpected mode {self.mode!r}; "
+                    f"expected 'ssl' or 'supervised'"
+                )
             return self.mode
         if sweep_name is not None:
             return "ssl" if is_ssl_suite(sweep_name) else "supervised"
@@ -305,10 +353,8 @@ class ExperimentManager:
         start_time: str = None,
         seed: int = None,
     ):
-        """Write per-run run_status.json - local source of truth for Colab
-        recovery. `seed` should be passed explicitly (run_seed) so the
-        artifact is correct regardless of call ordering; falls back to the
-        current self.seed when omitted."""
+        """Write per-run run_status.json — local source of truth for
+        Colab recovery."""
         payload = {
             "status": status,
             "run_dir": str(run_dir),
@@ -357,18 +403,10 @@ class ExperimentManager:
         run_name: str,
         run_seed: int,
     ) -> Dict:
-        """
-        Merge base config with hyperparameter overrides.
-
-        Uses ``merge_config_with_overrides`` (src/utils/configs.py) for
-        the copy + dotted-path application. Every numeric value used in
-        quick mode comes from ``config["quick"]``; there are no inline
-        defaults in this method.
-        """
+        """Merge base config with hyperparameter overrides."""
         config = merge_config_with_overrides(self.base_config, hyperparams)
 
-        # Defensive: ensure sections exist (defaults normally provide them,
-        # but a caller using defaults_rel_path=None would miss them).
+        # Defensive: ensure sections exist.
         for section in (
             "training",
             "model",
@@ -386,12 +424,16 @@ class ExperimentManager:
             config["training"]["epochs"] = q["epochs"]
             config["training"]["patience"] = q["patience"]
             config["training"]["warmup_epochs"] = q["warmup_epochs"]
+            # Small batch so SimCLR's B>=2 constraint is satisfiable on a
+            # 100-row quick dataset. Default-config `batch_size: 32`
+            # cannot produce a val batch from a 20-row quick split.
+            config["training"]["batch_size"] = q["batch_size"]
             config["training"].pop("warmup_steps", None)
 
         # Per-run seed
         config["experiment"]["seed"] = run_seed
 
-        # W&B identifiers. wandb_project comes from defaults — no fallback.
+        # W&B identifiers. wandb_project comes from defaults.
         config["logging"]["wandb_run_name"] = run_name
         config["logging"]["wandb_run_id"] = f"{self.experiment_name}_{run_name}"
 
@@ -454,19 +496,13 @@ class ExperimentManager:
 
         Args:
             run_index: 1-based run counter; determines the per-run seed
-                (``base_seed + run_index - 1``) and the run directory suffix.
+                and the run directory suffix.
             sweep_name: Name used in the run directory and results CSV.
             hyperparams: Dotted-path overrides applied to the base config.
             dry_run: If True, skip training and only emit the resolved
                 config + run_status.json.
             mode: Explicit trainer mode (``"supervised"`` or ``"ssl"``).
                 When provided, ``_resolve_mode(sweep_name)`` is bypassed.
-                This decouples trainer selection from the sweep name, which
-                matters for single runs whose names (e.g. ``"single_ssl"``)
-                do not match ``SSL_SUITE_PREFIXES`` and would therefore be
-                mis-resolved to supervised under auto mode. When omitted,
-                the mode is inferred from ``sweep_name`` via
-                ``_resolve_mode`` — this preserves sweep behavior.
         """
         run_seed = self.base_seed + run_index - 1
         self.set_seed(run_seed)
@@ -477,6 +513,14 @@ class ExperimentManager:
 
         if mode is None:
             mode = self._resolve_mode(sweep_name)
+
+        # Fail fast: a bad mode string would otherwise silently fall
+        # through to supervised training.
+        if mode not in {"ssl", "supervised"}:
+            raise ValueError(
+                f"run_experiment: mode must be 'ssl' or 'supervised', " f"got {mode!r}"
+            )
+
         start_time = datetime.now().isoformat()
 
         if dry_run:
@@ -508,10 +552,24 @@ class ExperimentManager:
             )
 
             if mode == "ssl":
-                print(
-                    f"      ✓ Val Loss: {metrics.get('val_loss', 0):.4f} | "
-                    f"Contrastive Acc: {metrics.get('val_contrastive_acc', 0):.4f}"
-                )
+                # Prefer k-NN (the actual SSL quality metric when labels
+                # are available); fall back to loss otherwise.
+                val_knn = metrics.get("best_val_knn_acc")
+                if val_knn is not None:
+                    print(
+                        f"      ✓ kNN Acc: {val_knn:.4f} | "
+                        f"Val Loss: "
+                        f"{(metrics.get('best_val_loss') or metrics.get('val_loss') or 0):.4f} | "
+                        f"Contrastive Acc: "
+                        f"{(metrics.get('val_contrastive_acc') or 0):.4f}"
+                    )
+                else:
+                    print(
+                        f"      ✓ Val Loss: "
+                        f"{(metrics.get('val_loss') or 0):.4f} | "
+                        f"Contrastive Acc: "
+                        f"{(metrics.get('val_contrastive_acc') or 0):.4f}"
+                    )
             else:
                 print(
                     f"      ✓ Accuracy: {metrics.get('accuracy', 0):.4f} | "
@@ -578,30 +636,18 @@ class ExperimentManager:
                 if len(df_results) == 0:
                     summary += "### No successful runs to rank\n\n"
                 elif mode == "ssl":
-                    sort_col = "val_loss"
-                    ascending = True
-                    summary += "### Top 5 Runs by Val Loss (lowest first)\n\n"
-                    summary += "| Run ID | Val Loss | Contrastive Acc | LR | Batch Size | Seed |\n"
-                    summary += "|--------|----------|-----------------|-----|------------|------|\n"
-
-                    df_sorted = df_results.sort_values(sort_col, ascending=ascending)
-                    for _, row in df_sorted.head(5).iterrows():
-                        summary += (
-                            f"| {int(row['run_id'])} "
-                            f"| {row.get('val_loss', 0):.4f} "
-                            f"| {row.get('val_contrastive_acc', 0):.4f} "
-                            f"| {row.get('training.learning_rate', 'N/A')} "
-                            f"| {row.get('training.batch_size', 'N/A')} "
-                            f"| {row.get('experiment.seed', 'N/A')} |\n"
-                        )
+                    df_sorted = self._sort_ssl_results(df_results)
+                    summary += (
+                        "### Top 5 Runs — SSL\n\n"
+                        "Ranked by `best_val_knn_acc` (desc) when labels were "
+                        "available; otherwise `best_val_loss` (asc).\n\n"
+                    )
+                    summary += self._render_ssl_table(df_sorted)
                 else:
-                    sort_col = "accuracy"
-                    ascending = False
+                    df_sorted = df_results.sort_values("accuracy", ascending=False)
                     summary += "### Top 5 Runs by Accuracy\n\n"
                     summary += "| Run ID | Accuracy | Macro F1 | Learning Rate | Batch Size | Seed |\n"
                     summary += "|--------|----------|----------|---------------|------------|------|\n"
-
-                    df_sorted = df_results.sort_values(sort_col, ascending=ascending)
                     for _, row in df_sorted.head(5).iterrows():
                         summary += (
                             f"| {int(row['run_id'])} "
@@ -657,7 +703,8 @@ class ExperimentManager:
                 f"This run was executed in **quick mode**:\n"
                 f"- Epochs forced to {q['epochs']}\n"
                 f"- Patience forced to {q['patience']}\n"
-                f"- Warmup epochs forced to {q['warmup_epochs']} (warmup_steps removed)\n"
+                f"- Warmup epochs forced to {q['warmup_epochs']}\n"
+                f"- Batch size forced to {q['batch_size']}\n"
                 f"- Max {q['max_samples_per_class']} samples per class\n"
                 f"\n"
                 f"These results are for **smoke-testing** only — do not\n"
@@ -668,6 +715,67 @@ class ExperimentManager:
             f.write(summary)
 
         print(f"\n✓ Experiment summary saved to {summary_path}")
+
+    # ------------------------------------------------------------------ #
+    # Summary helpers
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _sort_ssl_results(df_results: pd.DataFrame) -> pd.DataFrame:
+        """SSL ranking: prefer best_val_knn_acc desc, else best_val_loss asc."""
+        knn = df_results.get("best_val_knn_acc")
+        if knn is not None and knn.notna().any():
+            loss_col = None
+            for c in ("best_val_loss", "val_loss"):
+                if c in df_results.columns:
+                    loss_col = c
+                    break
+            if loss_col is not None:
+                return df_results.sort_values(
+                    by=["best_val_knn_acc", loss_col],
+                    ascending=[False, True],
+                    na_position="last",
+                )
+            return df_results.sort_values(
+                "best_val_knn_acc", ascending=False, na_position="last"
+            )
+        for c in ("best_val_loss", "val_loss"):
+            if c in df_results.columns:
+                return df_results.sort_values(c, ascending=True, na_position="last")
+        return df_results
+
+    @staticmethod
+    def _render_ssl_table(df_sorted: pd.DataFrame) -> str:
+        cols = [
+            ("run_id", "Run ID", "{:d}"),
+            ("best_val_knn_acc", "Best kNN Acc", "{:.4f}"),
+            ("val_knn_macro_f1", "kNN Macro F1", "{:.4f}"),
+            ("val_knn_balanced_acc", "kNN Bal Acc", "{:.4f}"),
+            ("best_val_loss", "Best Val Loss", "{:.4f}"),
+            ("best_epoch", "Best Ep", "{:d}"),
+            ("experiment.seed", "Seed", "{}"),
+        ]
+        present = [(k, h, f) for k, h, f in cols if k in df_sorted.columns]
+        header = "| " + " | ".join(h for _, h, _ in present) + " |\n"
+        sep = "|" + "|".join("-" * (len(h) + 2) for _, h, _ in present) + "|\n"
+        out = header + sep
+        for _, row in df_sorted.head(5).iterrows():
+            cells = []
+            for k, _, fmt in present:
+                v = row.get(k)
+                if v is None or (isinstance(v, float) and np.isnan(v)):
+                    cells.append("N/A")
+                else:
+                    try:
+                        if fmt == "{:d}":
+                            cells.append(fmt.format(int(v)))
+                        elif fmt == "{}":
+                            cells.append(fmt.format(v))
+                        else:
+                            cells.append(fmt.format(float(v)))
+                    except (TypeError, ValueError):
+                        cells.append(str(v))
+            out += "| " + " | ".join(cells) + " |\n"
+        return out
 
 
 def main():
@@ -720,7 +828,8 @@ def main():
         action="store_true",
         help=(
             "Smoke test: apply quick.* overrides from "
-            "configs/default_configs.yaml (epochs, patience, warmup, data cap)"
+            "configs/default_configs.yaml (epochs, patience, warmup, "
+            "batch_size, data cap)"
         ),
     )
     parser.add_argument(
@@ -766,6 +875,7 @@ def main():
                 f"   ⚡ QUICK MODE: {q['epochs']} epochs, "
                 f"patience {q['patience']}, "
                 f"warmup {q['warmup_epochs']}, "
+                f"batch {q['batch_size']}, "
                 f"max {q['max_samples_per_class']}/class"
             )
         print(f"{'='*80}\n")
@@ -814,6 +924,7 @@ def main():
             f"   ⚡ QUICK MODE: {q['epochs']} epochs, "
             f"patience {q['patience']}, "
             f"warmup {q['warmup_epochs']}, "
+            f"batch {q['batch_size']}, "
             f"max {q['max_samples_per_class']}/class"
         )
     print(f"{'='*80}\n")
