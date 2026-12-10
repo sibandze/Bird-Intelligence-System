@@ -31,7 +31,6 @@ from src.utils.configs import (
 )
 from experiments.sweep_configs import SWEEP_SUITES
 
-# Adjust this import to wherever `canonical_species` lives in your tree.
 from src.data.canonical_species import canonical_species
 from src.trainers import SupervisedTransformerExperimentTrainer
 from src.trainers import SimCLRExperimentTrainer
@@ -48,7 +47,11 @@ def is_ssl_suite(sweep_name: str) -> bool:
 
 
 class ExperimentManager:
-    """Manages experiment runs and result collection."""
+    """Manages experiment runs and result collection.
+
+    No inline defaults: every fallback lives in ``configs/default_configs.yaml``.
+    Missing config keys raise ``KeyError`` — fail fast on drift.
+    """
 
     ROOT_DIR = Path(__file__).parent.parent
 
@@ -62,24 +65,8 @@ class ExperimentManager:
     ):
         """Initialize an experiment manager.
 
-        Every argument defaults to ``None`` (except ``quick``), meaning
-        "use the value from ``configs/default_configs.yaml``". Passing a
-        non-``None`` value overrides the corresponding default.
-
-        Args:
-            base_config_path: Path to the user config. ``None`` -> resolved
-                from ``experiment.default_config_path``.
-            results_dir: Root dir for outputs. ``None`` -> from
-                ``experiment.results_dir``.
-            mode: ``"supervised"``, ``"ssl"``, or ``"auto"``. ``None`` ->
-                from ``experiment.mode``.
-            seed: Base seed for the sweep. ``None`` -> from
-                ``experiment.base_seed``.
-            quick: If True, smoke-test mode. Overrides training hyperparams
-                and data sampling with values from the ``quick`` config
-                section.
+        ``None`` args fall back to ``configs/default_configs.yaml``.
         """
-        # ── Load config first (needed to resolve remaining args) ────────
         if base_config_path is None:
             base_config_path = bootstrap_config_path(self.ROOT_DIR)
         self.base_config_path = Path(base_config_path)
@@ -93,7 +80,6 @@ class ExperimentManager:
 
         exp_cfg = self.base_config["experiment"]
 
-        # ── Resolve optional args from config ───────────────────────────
         resolved_results_dir = (
             results_dir if results_dir is not None else exp_cfg["results_dir"]
         )
@@ -101,11 +87,10 @@ class ExperimentManager:
         self.results_dir.mkdir(exist_ok=True, parents=True)
 
         self.mode = mode if mode is not None else exp_cfg["mode"]
-        # Fail fast on bad mode — a typo would otherwise reach
-        # run_experiment() and silently default to supervised.
         if self.mode not in _VALID_MODES:
             raise ValueError(
-                f"mode must be one of {sorted(_VALID_MODES)}, " f"got {self.mode!r}"
+                f"mode must be one of {sorted(_VALID_MODES)}, "
+                f"got {self.mode!r}"
             )
 
         self.base_seed = seed if seed is not None else exp_cfg["base_seed"]
@@ -119,7 +104,8 @@ class ExperimentManager:
                 f"patience={q['patience']}, "
                 f"warmup_epochs={q['warmup_epochs']}, "
                 f"batch_size={q['batch_size']} "
-                f"+ max {q['max_samples_per_class']} samples per class"
+                f"+ max {q['max_samples_per_class']} samples per class "
+                f"+ W&B off"
             )
 
         self.set_seed(self.base_seed)
@@ -146,19 +132,13 @@ class ExperimentManager:
 
         Supervised-only filters (``min_samples_per_species``, distillation
         to ``num_classes × num_samples_per_class``) are skipped when
-        ``mode == "ssl"``. SSL is label-free — more recordings, including
-        rare species, is strictly better for representation learning.
+        ``mode == "ssl"``. SSL is label-free.
 
         Quick mode
         ----------
         For SSL, the cap is **label-independent**: a uniform random
-        subsample. This works even when ``label_column`` is missing from
-        the CSV or contains NaN, whereas a groupby-based cap would crash
-        or silently drop unlabeled rows. Supervised keeps the balanced
-        groupby cap (labels are required for supervised anyway).
-
-        Args:
-            mode: ``"supervised"`` or ``"ssl"``.
+        subsample. Works even when ``label_column`` is missing or NaN.
+        Supervised keeps the balanced groupby cap.
         """
         if self.df is not None:
             return self.df
@@ -183,8 +163,6 @@ class ExperimentManager:
         label_col = data_cfg["label_column"]
 
         # ── Label column check (mode-aware) ────────────────────────────
-        # Supervised hard-requires labels. SSL only requires the column
-        # for k-NN eval — training is label-free, so proceed if absent.
         if label_col not in full_df.columns:
             if mode == "supervised":
                 raise KeyError(
@@ -241,8 +219,6 @@ class ExperimentManager:
                     random_state=self.base_seed,
                 ).reset_index(drop=True)
             else:
-                # Balanced per-class cap (works for supervised and
-                # labeled SSL alike).
                 n_classes = full_df[label_col].nunique()
                 print(
                     f"⚡ Quick mode: sampling up to {max_per} per class "
@@ -325,14 +301,7 @@ class ExperimentManager:
         return self.df
 
     def _resolve_mode(self, sweep_name: Optional[str] = None) -> str:
-        """Determine training mode for a given sweep.
-
-        Single source of truth for mode resolution. ``main()`` and
-        ``run_experiment()`` must both go through here.
-
-        Args:
-            sweep_name: Suite/sweep name, or ``None`` for a single run.
-        """
+        """Determine training mode for a given sweep."""
         if self.mode != "auto":
             if self.mode not in {"ssl", "supervised"}:
                 raise ValueError(
@@ -424,11 +393,13 @@ class ExperimentManager:
             config["training"]["epochs"] = q["epochs"]
             config["training"]["patience"] = q["patience"]
             config["training"]["warmup_epochs"] = q["warmup_epochs"]
-            # Small batch so SimCLR's B>=2 constraint is satisfiable on a
-            # 100-row quick dataset. Default-config `batch_size: 32`
-            # cannot produce a val batch from a 20-row quick split.
             config["training"]["batch_size"] = q["batch_size"]
+            # Full cosine schedule within quick epochs so smoke runs
+            # actually exercise the LR schedule.
+            config["training"]["t_max"] = q["epochs"]
             config["training"].pop("warmup_steps", None)
+            # W&B is always off in quick mode.
+            config["logging"]["use_wandb"] = False
 
         # Per-run seed
         config["experiment"]["seed"] = run_seed
@@ -492,18 +463,7 @@ class ExperimentManager:
         dry_run: bool = False,
         mode: Optional[str] = None,
     ) -> Optional[Dict]:
-        """Run a single training experiment.
-
-        Args:
-            run_index: 1-based run counter; determines the per-run seed
-                and the run directory suffix.
-            sweep_name: Name used in the run directory and results CSV.
-            hyperparams: Dotted-path overrides applied to the base config.
-            dry_run: If True, skip training and only emit the resolved
-                config + run_status.json.
-            mode: Explicit trainer mode (``"supervised"`` or ``"ssl"``).
-                When provided, ``_resolve_mode(sweep_name)`` is bypassed.
-        """
+        """Run a single training experiment."""
         run_seed = self.base_seed + run_index - 1
         self.set_seed(run_seed)
 
@@ -514,11 +474,10 @@ class ExperimentManager:
         if mode is None:
             mode = self._resolve_mode(sweep_name)
 
-        # Fail fast: a bad mode string would otherwise silently fall
-        # through to supervised training.
         if mode not in {"ssl", "supervised"}:
             raise ValueError(
-                f"run_experiment: mode must be 'ssl' or 'supervised', " f"got {mode!r}"
+                f"run_experiment: mode must be 'ssl' or 'supervised', "
+                f"got {mode!r}"
             )
 
         start_time = datetime.now().isoformat()
@@ -552,8 +511,6 @@ class ExperimentManager:
             )
 
             if mode == "ssl":
-                # Prefer k-NN (the actual SSL quality metric when labels
-                # are available); fall back to loss otherwise.
                 val_knn = metrics.get("best_val_knn_acc")
                 if val_knn is not None:
                     print(
@@ -705,7 +662,9 @@ class ExperimentManager:
                 f"- Patience forced to {q['patience']}\n"
                 f"- Warmup epochs forced to {q['warmup_epochs']}\n"
                 f"- Batch size forced to {q['batch_size']}\n"
+                f"- t_max forced to {q['epochs']} (full cosine within {q['epochs']} epochs)\n"
                 f"- Max {q['max_samples_per_class']} samples per class\n"
+                f"- W&B disabled (forced in quick mode)\n"
                 f"\n"
                 f"These results are for **smoke-testing** only — do not\n"
                 f"compare them against full-data baselines.\n"
@@ -829,7 +788,7 @@ def main():
         help=(
             "Smoke test: apply quick.* overrides from "
             "configs/default_configs.yaml (epochs, patience, warmup, "
-            "batch_size, data cap)"
+            "batch_size, data cap). W&B is always disabled in quick mode."
         ),
     )
     parser.add_argument(
@@ -844,7 +803,6 @@ def main():
 
     args = parser.parse_args()
 
-    # Manager resolves every None from default_configs.yaml.
     manager = ExperimentManager(
         base_config_path=args.config,
         results_dir=args.results_dir,
@@ -876,7 +834,9 @@ def main():
                 f"patience {q['patience']}, "
                 f"warmup {q['warmup_epochs']}, "
                 f"batch {q['batch_size']}, "
-                f"max {q['max_samples_per_class']}/class"
+                f"t_max {q['epochs']}, "
+                f"max {q['max_samples_per_class']}/class, "
+                f"W&B off (forced)"
             )
         print(f"{'='*80}\n")
 
@@ -925,7 +885,9 @@ def main():
             f"patience {q['patience']}, "
             f"warmup {q['warmup_epochs']}, "
             f"batch {q['batch_size']}, "
-            f"max {q['max_samples_per_class']}/class"
+            f"t_max {q['epochs']}, "
+            f"max {q['max_samples_per_class']}/class, "
+            f"W&B off (forced)"
         )
     print(f"{'='*80}\n")
 
@@ -933,7 +895,6 @@ def main():
     print(f"📊 Total configurations to run: {total_runs}")
 
     if not args.dry_run:
-        # Display-only estimates; not functional defaults.
         est_min = 1 if manager.quick else 10
         print(
             f"⚠️  This will take approximately {total_runs * est_min} minutes "
