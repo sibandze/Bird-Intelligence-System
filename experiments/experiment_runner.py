@@ -132,26 +132,20 @@ class ExperimentManager:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
 
-    def load_data(self):
-        """Load and distill the dataset.
+    def load_data(self, mode: str = "supervised"):
+        """Load and prepare the dataset for the given training mode.
 
-        Pipeline:
-          1. Read the metadata CSV.
-          2. Canonicalize species labels if configured
-             (``data.canonicalize_species``).
-          3. Drop species with < ``data.min_samples_per_species`` recordings.
-          4. If quick mode: cap at ``quick.max_samples_per_class`` per class.
-          5. If not ``data.full_dataset``: distill to
-             ``data.num_classes`` x ``data.num_samples_per_class``.
-          6. Otherwise: use the full (post-filter) dataset.
+        Supervised-only filters (``min_samples_per_species``, distillation
+        to ``num_classes × num_samples_per_class``) are skipped when
+        ``mode == "ssl"``. SSL is label-free — more recordings, including
+        rare species, is strictly better for representation learning.
+
+        Args:
+            mode: ``"supervised"`` or ``"ssl"``.
         """
         if self.df is not None:
             return self.df
 
-        # Reset global RNGs to base seed before any sampling. load_data()
-        # may be called after run_experiment() has already mutated self.seed
-        # to a per-run seed, so without this the distillation / quick-sample
-        # would depend on call order.
         self.set_seed(self.base_seed)
 
         csv_path = resolve_metadata_csv_path(self.base_config)
@@ -173,28 +167,33 @@ class ExperimentManager:
                 f"  python pipeline/pipeline_runner.py"
             )
 
-        # ── Filter long-tail species ────────────────────────────────────
-        min_samples = data_cfg["min_samples_per_species"]
-        if min_samples > 0:
-            counts = full_df.groupby(label_col).size()
-            keep = counts[counts >= min_samples].index
-            dropped_species = len(counts) - len(keep)
-            dropped_rows = int((~full_df[label_col].isin(keep)).sum())
-            if dropped_species > 0:
-                print(
-                    f"✓ Filtered {dropped_species} species with <"
-                    f"{min_samples} recordings ({dropped_rows} rows dropped)"
-                )
-            full_df = full_df[full_df[label_col].isin(keep)].reset_index(drop=True)
+        # ── Filter long-tail species (supervised only) ─────────────────
+        if mode == "supervised":
+            min_samples = data_cfg["min_samples_per_species"]
+            if min_samples > 0:
+                counts = full_df.groupby(label_col).size()
+                keep = counts[counts >= min_samples].index
+                dropped_species = len(counts) - len(keep)
+                dropped_rows = int((~full_df[label_col].isin(keep)).sum())
+                if dropped_species > 0:
+                    print(
+                        f"✓ Filtered {dropped_species} species with <"
+                        f"{min_samples} recordings ({dropped_rows} rows dropped)"
+                    )
+                full_df = full_df[full_df[label_col].isin(keep)].reset_index(drop=True)
+        else:
+            print(
+                f"✓ SSL mode: skipping min_samples_per_species filter "
+                f"(label-free, using all {len(full_df)} recordings)"
+            )
 
         if len(full_df) == 0:
             raise RuntimeError(
-                f"No samples remain after canonicalization + "
-                f"min_samples_per_species={min_samples} filter. "
-                f"Lower data.min_samples_per_species."
+                "No samples remain after filtering. "
+                "Check data.min_samples_per_species."
             )
 
-        # ── Quick mode: cap samples per class ───────────────────────────
+        # ── Quick mode: cap samples per class (same for both modes) ────
         if self.quick:
             q = self.base_config["quick"]
             max_per = q["max_samples_per_class"]
@@ -214,10 +213,10 @@ class ExperimentManager:
             print(f"✓ Quick dataset: {len(self.df)} samples")
             return self.df
 
-        # ── Standard distillation (optional) ────────────────────────────
+        # ── Distillation (supervised only) ─────────────────────────────
         use_full_dataset = data_cfg["full_dataset"]
 
-        if not use_full_dataset:
+        if mode == "supervised" and not use_full_dataset:
             requested_classes = data_cfg["num_classes"]
             requested_samples = data_cfg["num_samples_per_class"]
             print(
@@ -773,7 +772,7 @@ def main():
 
         if not args.dry_run:
             try:
-                manager.load_data()
+                manager.load_data(mode=effective_mode)
             except FileNotFoundError as e:
                 print(f"❌ Error: {e}")
                 sys.exit(1)
@@ -832,7 +831,7 @@ def main():
         print(f"💾 Results will be saved to: {manager.results_dir}\n")
 
         try:
-            manager.load_data()
+            manager.load_data(mode=effective_mode)
         except FileNotFoundError as e:
             print(f"❌ Error: {e}")
             sys.exit(1)
