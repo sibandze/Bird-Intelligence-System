@@ -13,6 +13,7 @@ from .json_logger import JSONLoggerCallback
 from .wandb_logger import WandBLoggerCallback
 from .plot_metrics import PlotMetricsCallback
 from .auto_report import AutoReportCallback
+from .sslknnevalcallback import SSLKNNEvalCallback
 
 __all__ = [
     "Callback",
@@ -23,6 +24,7 @@ __all__ = [
     "WandBLoggerCallback",
     "PlotMetricsCallback",
     "AutoReportCallback",
+    "SSLKNNEvalCallback",
     "_EPOCH_META_KEYS",
     "_atomic_torch_save",
     "_atomic_write_text",
