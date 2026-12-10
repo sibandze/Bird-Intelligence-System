@@ -38,7 +38,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -58,6 +58,12 @@ EASY_TRAIN_ACC_THRESHOLD = 0.99
 EASY_GAP_THRESHOLD = 0.05
 GRAD_NORM_WARN = 10.0
 
+# Columns whose NaN values are expected / structural, not worth warning on.
+#   * best_metric / best_epoch: null until the first improvement
+#   * val_knn_*: only populated on every-N epochs when knn_eval is enabled
+_SPARSE_EXPECTED_PREFIXES = ("val_knn_",)
+_SPARSE_EXPECTED_EXACT = frozenset({"best_metric", "best_epoch"})
+
 
 def _safe_float(x, default=None):
     try:
@@ -67,6 +73,12 @@ def _safe_float(x, default=None):
         return v
     except (TypeError, ValueError):
         return default
+
+
+def _is_sparse_expected(col: str) -> bool:
+    if col in _SPARSE_EXPECTED_EXACT:
+        return True
+    return any(col.startswith(p) for p in _SPARSE_EXPECTED_PREFIXES)
 
 
 def _md_table(headers: List[str], rows: List[List[Any]]) -> str:
@@ -182,13 +194,11 @@ class TrainingLogAnalyst:
     # Objective resolution
     # ==================================================================
     def _resolve_objective(self, df: pd.DataFrame) -> str:
-        # Preferred: explicit 'objective' column in the history
         if "objective" in df.columns:
             vals = df["objective"].dropna()
             if len(vals) > 0:
                 return str(vals.iloc[-1])
 
-        # Fallback: infer from column names
         cols = set(df.columns)
         if "val_contrastive_acc" in cols or "train_contrastive_acc" in cols:
             logger.warning(
@@ -217,25 +227,35 @@ class TrainingLogAnalyst:
             if "attempt" in df.columns
             else 0
         )
-        nan_cols = [c for c in df.columns if df[c].isna().any()]
+
+        # Split NaN report into informational + warn-worthy. Sparse
+        # metrics (val_knn_*), pre-first-best best_metric/best_epoch,
+        # and any all-NaN column in a short run are not warning-worthy.
+        nan_all = [c for c in df.columns if df[c].isna().any()]
+        nan_warn = [c for c in nan_all if not _is_sparse_expected(c)]
+
         return {
             "history": {
                 "n_epochs": int(n),
                 "first_epoch": int(epochs.iloc[0]),
                 "last_epoch": int(epochs.iloc[-1]),
                 "attempts": attempts,
-                "nan_metrics": nan_cols,
+                "nan_metrics": nan_warn,        # warn-worthy
+                "nan_metrics_all": nan_all,     # full (informational)
             },
             "short_history": n < MIN_EPOCHS_FOR_STATS,
         }
 
     def _best_epoch(self, df: pd.DataFrame, monitor: str, mode: str) -> Dict[str, Any]:
-        """Locate the best epoch.
+        """Locate the best epoch for ``monitor``.
 
-        Primary source: the last row's `best_epoch` field, which the
+        Primary source: the last row's ``best_epoch`` field, which the
         trainer writes from its own _update_best logic and therefore
-        agrees exactly with CheckpointCallback's criterion. Fallback:
-        recompute from the monitor column.
+        agrees exactly with CheckpointCallback's criterion. Only valid
+        when ``monitor`` matches the trainer's ``best_monitor`` — which
+        the caller must ensure (see _resolve_ssl_monitor for SSL).
+
+        Fallback: recompute min/max directly from the monitor column.
         """
         if "best_epoch" in df.columns:
             be = _safe_float(df.iloc[-1].get("best_epoch"))
@@ -308,7 +328,6 @@ class TrainingLogAnalyst:
             }
         last_epoch = int(df["epoch"].iloc[-1])
         since = last_epoch - best_epoch
-        # Improved recently if the best is within the recent window
         improved = since < RECENT_WINDOW
         return {
             "plateaued": since >= PLATEAU_EPOCHS,
@@ -331,7 +350,9 @@ class TrainingLogAnalyst:
         gn_p95 = float(np.percentile(gn, 95)) if len(gn) > 0 else None
 
         unstable = val_loss_std is not None and val_loss_std > UNSTABLE_STD_THRESHOLD
-        grad_warn = gn_max is not None and gn_max > GRAD_NORM_WARN
+        # Warn if the SUSTAINED grad norm (p95) is high — a single epoch-1
+        # spike that self-corrects is expected and handled by clipping.
+        grad_warn = gn_p95 is not None and gn_p95 > GRAD_NORM_WARN
 
         return {
             "val_loss_std_recent": val_loss_std,
@@ -342,6 +363,47 @@ class TrainingLogAnalyst:
             "unstable": bool(unstable),
             "grad_norm_warning": bool(grad_warn),
         }
+
+    # ==================================================================
+    # Divergence detection (P5)
+    # ==================================================================
+    def _check_divergence(
+        self, df: pd.DataFrame
+    ) -> Tuple[bool, Optional[int], Optional[float], Optional[float]]:
+        """Detect monotone train/val divergence over the smallest recent
+        window that supports it.
+
+        Returns ``(diverged, window, train_delta, val_delta)``. Tries
+        window sizes 2, 3, 5 in ascending order; requires train_loss
+        strictly decreasing AND val_loss strictly increasing across the
+        window, plus val_delta > UNSTABLE_STD_THRESHOLD (so noise-only
+        micro-trends don't fire).
+
+        Earlier firing (small window) is better: it detects the problem
+        while there's still training budget left to act.
+        """
+        n = len(df)
+        if n < 2:
+            return False, None, None, None
+
+        for w in (2, 3, RECENT_WINDOW):
+            if w > n:
+                continue
+            if "train_loss" not in df.columns or "val_loss" not in df.columns:
+                return False, None, None, None
+            tr = df["train_loss"].iloc[-w:].to_numpy(dtype=float)
+            va = df["val_loss"].iloc[-w:].to_numpy(dtype=float)
+            if np.isnan(tr).any() or np.isnan(va).any():
+                continue
+            d_tr = np.diff(tr)
+            d_va = np.diff(va)
+            if not ((d_tr < 0).all() and (d_va > 0).all()):
+                continue
+            val_delta = float(va[-1] - va[0])
+            if val_delta <= UNSTABLE_STD_THRESHOLD:
+                continue
+            return True, w, float(tr[-1] - tr[0]), val_delta
+        return False, None, None, None
 
     # ==================================================================
     # Supervised analysis
@@ -371,9 +433,6 @@ class TrainingLogAnalyst:
             "evidence": evidence,
             "suggestions": suggestions,
             "warnings": warnings,
-            # Backward-compat scalar for downstream tools like
-            # hparam_advisor.py (still mocked; will need updating to
-            # read report["best"]["value"] + report["best"]["criterion"]).
             "compat": {"best_val_acc": best.get("value")},
         }
 
@@ -383,19 +442,14 @@ class TrainingLogAnalyst:
         val_win = _safe_float(last.get("val_window_acc"))
         val_rec = _safe_float(last.get("val_acc"))
 
-        # Apples-to-apples gap: window-level vs window-level
         gap_window = (
             train_acc - val_win
             if train_acc is not None and val_win is not None
             else None
         )
-        # Recording-level benefit from averaging
         gap_agg = (
             val_rec - val_win if val_rec is not None and val_win is not None else None
         )
-
-        # Primary signal falls back to recording-level gap only when
-        # window-level is unavailable (older runs before val_window_acc).
         gap = (
             gap_window
             if gap_window is not None
@@ -514,20 +568,61 @@ class TrainingLogAnalyst:
             return False
         if abs(train_acc - val_acc) > EASY_GAP_THRESHOLD:
             return False
-        # Require sustained high performance over the recent window
         recent = self._recent(df, "val_acc")
         if len(recent) < 3 or float(np.mean(recent)) < EASY_VAL_ACC_THRESHOLD:
             return False
         return True
 
     # ==================================================================
-    # SimCLR analysis
+    # SimCLR analysis (P1)
     # ==================================================================
+    def _resolve_ssl_monitor(self, df: pd.DataFrame) -> str:
+        """Detect which metric the SSL trainer monitored.
+
+        The trainer's ``best_epoch``/``best_metric`` fields encode which
+        metric ``_update_best`` tracked. If ``val_knn_acc`` is present
+        AND ``best_metric`` matches the val_knn_acc value at
+        ``best_epoch`` (within tolerance), the trainer monitored k-NN
+        accuracy. Otherwise it fell back to ``val_loss``.
+        """
+        if "val_knn_acc" not in df.columns or df["val_knn_acc"].dropna().empty:
+            return "val_loss"
+        last = df.iloc[-1]
+        be = _safe_float(last.get("best_epoch"))
+        bm = _safe_float(last.get("best_metric"))
+        if be is None or bm is None or be <= 0:
+            return "val_loss"
+        match = df[df["epoch"] == int(be)]
+        if len(match) == 0:
+            return "val_loss"
+        knn_val = _safe_float(match.iloc[0].get("val_knn_acc"))
+        if knn_val is not None and abs(knn_val - bm) < 1e-6:
+            return "val_knn_acc"
+        return "val_loss"
+
     def _analyze_ssl(
         self, df: pd.DataFrame, test: Dict[str, Any], common: Dict[str, Any]
     ) -> Dict[str, Any]:
-        monitor, mode = "val_loss", "min"
+        monitor = self._resolve_ssl_monitor(df)
+        mode = "max" if monitor == "val_knn_acc" else "min"
         best = self._best_epoch(df, monitor, mode)
+
+        # Independent val_loss minimum. Tracked separately from the
+        # monitored metric so callers can distinguish "epoch selected by
+        # best_monitor" (checkpoint) from "epoch of minimum val_loss".
+        if "val_loss" in df.columns:
+            vl = df[["epoch", "val_loss"]].dropna()
+            if not vl.empty:
+                idx = vl["val_loss"].idxmin()
+                best["val_loss_min"] = float(df.loc[idx, "val_loss"])
+                best["val_loss_min_epoch"] = int(df.loc[idx, "epoch"])
+            else:
+                best["val_loss_min"] = None
+                best["val_loss_min_epoch"] = None
+        else:
+            best["val_loss_min"] = None
+            best["val_loss_min_epoch"] = None
+
         convergence = self._convergence(df, monitor, mode, best.get("epoch"))
         stability = self._stability(df)
 
@@ -535,7 +630,6 @@ class TrainingLogAnalyst:
             df, best, convergence, stability, common
         )
 
-        # Always attach: contrastive accuracy is not the arbiter
         warnings.append(
             "Contrastive accuracy is NOT downstream species accuracy. "
             "Compare SimCLR checkpoints via frozen-encoder linear probe."
@@ -552,7 +646,14 @@ class TrainingLogAnalyst:
             "evidence": evidence,
             "suggestions": suggestions,
             "warnings": warnings,
-            "compat": {"best_val_loss": best.get("value")},
+            "compat": {
+                # True minimum val_loss (regardless of monitor). Downstream
+                # tools ranking by loss must use this, not best["value"].
+                "best_val_loss": best.get("val_loss_min"),
+                "best_val_knn_acc": (
+                    best.get("value") if monitor == "val_knn_acc" else None
+                ),
+            },
         }
 
     def _diagnose_ssl(self, df, best, convergence, stability, common):
@@ -569,6 +670,15 @@ class TrainingLogAnalyst:
         if common["history"]["nan_metrics"]:
             warnings.append(
                 f"NaN values present in: {', '.join(common['history']['nan_metrics'])}"
+            )
+
+        # 0. Grad-norm warning (independent of val_loss instability)
+        if stability.get("grad_norm_warning"):
+            warnings.append(
+                f"grad_norm p95 = {stability['grad_norm_p95']:.2f} "
+                f"(max = {stability['grad_norm_max']:.2f}) > {GRAD_NORM_WARN}. "
+                f"Training stabilized via gradient_clip, but consider warmup "
+                f"or lower LR if sustained."
             )
 
         # 1. Instability dominates everything
@@ -589,32 +699,30 @@ class TrainingLogAnalyst:
             ]
             return "UNSTABLE_VAL", evidence, suggestions, warnings
 
-        # 2. Train/val divergence
-        train_loss = self._recent(df, "train_loss")
-        val_loss = self._recent(df, "val_loss")
-        if len(train_loss) >= 3 and len(val_loss) >= 3:
-            t_trend = train_loss[-1] - train_loss[0]
-            v_trend = val_loss[-1] - val_loss[0]
-            if t_trend < -0.05 and v_trend > 0.05:
-                evidence.append(
-                    f"train_loss {t_trend:+.4f} vs val_loss {v_trend:+.4f} "
-                    f"over recent {RECENT_WINDOW} epochs"
-                )
-                suggestions += [
-                    "Strengthen augmentation (SSL is overfitting)",
-                    "Reduce capacity or add dropout in the projection head",
-                    "Check whether val split shares recordings with train",
-                ]
-                return "OVERFIT", evidence, suggestions, warnings
-
-        # 3. Plateau on val_loss
-        if convergence["plateaued"]:
+        # 2. Train/val divergence — try small windows first (P5)
+        diverged, window, t_delta, v_delta = self._check_divergence(df)
+        if diverged:
             evidence.append(
-                f"No val_loss improvement for {convergence['epochs_since_best']} epochs "
+                f"train_loss {t_delta:+.4f} vs val_loss {v_delta:+.4f} "
+                f"over last {window} epochs (monotone divergence)"
+            )
+            suggestions += [
+                "Strengthen augmentation (SSL is overfitting)",
+                "Reduce capacity or add dropout in the projection head",
+                "Check whether val split shares recordings with train",
+            ]
+            return "OVERFIT", evidence, suggestions, warnings
+
+        # 3. Plateau on the monitored metric
+        if convergence["plateaued"]:
+            criterion = best.get("criterion") or "val_loss"
+            evidence.append(
+                f"No {criterion} improvement for "
+                f"{convergence['epochs_since_best']} epochs "
                 f"(best={best['value']:.4f} @ ep {best['epoch']})"
             )
-            # Extra hint from contrastive loss magnitude
-            if best.get("value") is not None and best["value"] < 2.0:
+            tvlm = best.get("val_loss_min")
+            if tvlm is not None and tvlm < 2.0:
                 suggestions.append(
                     "Consider raising contrastive temperature (e.g. 0.07 → 0.10) "
                     "to prevent degenerate low-entropy representations"
@@ -625,8 +733,9 @@ class TrainingLogAnalyst:
             return "PLATEAU", evidence, suggestions, warnings
 
         if best.get("value") is not None:
+            criterion = best.get("criterion") or "val_loss"
             evidence.append(
-                f"Best val_loss={best['value']:.4f} @ epoch {best['epoch']}; "
+                f"Best {criterion}={best['value']:.4f} @ epoch {best['epoch']}; "
                 f"no instability or divergence signals"
             )
         else:
@@ -643,7 +752,6 @@ class TrainingLogAnalyst:
     def _analyze_generic(
         self, df: pd.DataFrame, test: Dict[str, Any], common: Dict[str, Any]
     ) -> Dict[str, Any]:
-        # Pick any val_* column
         val_cols = [
             c for c in df.columns if c.startswith("val_") and df[c].dtype.kind in "f"
         ]
@@ -690,7 +798,7 @@ class TrainingLogAnalyst:
         }
 
     # ==================================================================
-    # Markdown rendering
+    # Markdown rendering (P1)
     # ==================================================================
     def _render_markdown(self, report: Dict[str, Any]) -> str:
         lines: List[str] = []
@@ -702,7 +810,6 @@ class TrainingLogAnalyst:
             lines.append(f"**Error:** {report.get('error', '—')}")
             return "\n".join(lines)
 
-        # Header
         hist = report.get("history", {})
         best = report.get("best", {})
         lines.append(f"**Objective:** `{report.get('objective', '?')}`")
@@ -710,11 +817,23 @@ class TrainingLogAnalyst:
             f"**Epochs:** {hist.get('first_epoch')}–{hist.get('last_epoch')} "
             f"({hist.get('n_epochs')} total, attempts: {hist.get('attempts', 0)})"
         )
+
+        # Best-metric lines. For SSL with k-NN monitoring, two lines are
+        # shown: the checkpoint-selecting metric, and the independent
+        # minimum val_loss (which may be at a different epoch).
         if best.get("value") is not None:
+            criterion = best.get("criterion") or "metric"
             lines.append(
-                f"**Best {best['criterion']}:** {best['value']:.4f} "
-                f"@ epoch {best['epoch']}"
+                f"**Best {criterion}:** {best['value']:.4f} @ epoch {best['epoch']}"
             )
+            tvlm = best.get("val_loss_min")
+            tvlme = best.get("val_loss_min_epoch")
+            if tvlm is not None and tvlm != best.get("value"):
+                lines.append(
+                    f"**Best val_loss:** {tvlm:.4f} @ epoch {tvlme} "
+                    f"(independent minimum; not the checkpoint epoch)"
+                )
+
         lines.append(f"**Diagnosis:** **{report.get('diagnosis', 'UNKNOWN')}**")
         lines.append("")
 
@@ -727,14 +846,12 @@ class TrainingLogAnalyst:
                     f"{c['llm_diagnosis']}: {c['evidence_refs']}"
                 )
 
-        # Evidence
         if report.get("evidence"):
             lines.append("## Evidence")
             for e in report["evidence"]:
                 lines.append(f"- {e}")
             lines.append("")
 
-        # Test results
         test = report.get("test", {})
         if test.get("present"):
             lines.append("## Test Results")
@@ -749,7 +866,6 @@ class TrainingLogAnalyst:
                 lines.append("_evaluation_metrics.json present but no known scalars_")
             lines.append("")
 
-        # Overfit block (supervised only)
         overfit = report.get("overfit")
         if overfit:
             lines.append("## Overfit")
@@ -771,7 +887,6 @@ class TrainingLogAnalyst:
             )
             lines.append("")
 
-        # Stability
         stab = report.get("stability", {})
         if stab:
             lines.append("## Stability")
@@ -785,12 +900,12 @@ class TrainingLogAnalyst:
                         ["grad_norm max", stab.get("grad_norm_max")],
                         ["grad_norm p95", stab.get("grad_norm_p95")],
                         ["unstable", stab.get("unstable")],
+                        ["grad_norm_warning", stab.get("grad_norm_warning")],
                     ],
                 )
             )
             lines.append("")
 
-        # Convergence
         conv = report.get("convergence", {})
         if conv:
             lines.append("## Convergence")
@@ -806,14 +921,12 @@ class TrainingLogAnalyst:
             )
             lines.append("")
 
-        # Suggestions
         if report.get("suggestions"):
             lines.append("## Suggestions")
             for s in report["suggestions"]:
                 lines.append(f"- {s}")
             lines.append("")
 
-        # Warnings
         if report.get("warnings"):
             lines.append("## Warnings")
             for w in report["warnings"]:
