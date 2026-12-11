@@ -100,6 +100,17 @@ def _warn_on_stale_csvs(output_path: Path, signature: str) -> None:
         )
 
 
+def _build_processed_row(
+    row: pd.Series, rc_id: str, npy_filename: str, total_frames: int
+) -> dict:
+    """Build an output metadata row without environment-specific absolute paths."""
+    row_dict = row.to_dict()
+    row_dict["rc_id"] = rc_id
+    row_dict["spectrogram_filename"] = npy_filename
+    row_dict["total_frames"] = total_frames
+    return row_dict
+
+
 def run_data_pipeline(config):
     """Download + preprocess + canonicalize + write metadata CSV.
 
@@ -115,9 +126,9 @@ def run_data_pipeline(config):
 
     Output CSV columns:
         common_name, <raw_label_column>, <label_column>, Download_link,
-        xc_id, rc_id, spectrogram_filename, local_spectrogram_path,
-        total_frames, and any of recordist/date/location/country/
-        latitude/longitude that exist in the source CSV.
+        xc_id, rc_id, spectrogram_filename, total_frames, and any of
+        recordist/date/location/country/latitude/longitude that exist in
+        the source CSV.
     """
     start_time = time.time()
     data_cfg = config["data"]
@@ -221,12 +232,9 @@ def run_data_pipeline(config):
         if local_npy_path.exists():
             total_frames = get_spectrogram_frames(str(local_npy_path))
             if total_frames > 0:
-                row_dict = row.to_dict()
-                row_dict["rc_id"] = rc_id
-                row_dict["spectrogram_filename"] = npy_filename
-                row_dict["local_spectrogram_path"] = str(local_npy_path)
-                row_dict["total_frames"] = total_frames
-                processed_rows.append(row_dict)
+                processed_rows.append(
+                    _build_processed_row(row, rc_id, npy_filename, total_frames)
+                )
                 skipped_count += 1
                 pbar.set_postfix(
                     proc=processed_count,
@@ -266,12 +274,9 @@ def run_data_pipeline(config):
 
         if success:
             total_frames = get_spectrogram_frames(str(local_npy_path))
-            row_dict = row.to_dict()
-            row_dict["rc_id"] = rc_id
-            row_dict["spectrogram_filename"] = npy_filename
-            row_dict["local_spectrogram_path"] = str(local_npy_path)
-            row_dict["total_frames"] = total_frames
-            processed_rows.append(row_dict)
+            processed_rows.append(
+                _build_processed_row(row, rc_id, npy_filename, total_frames)
+            )
             processed_count += 1
         else:
             tqdm.write(f"⚠️ Could not create spectrogram for {rc_id}")

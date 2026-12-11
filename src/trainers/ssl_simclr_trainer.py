@@ -8,6 +8,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 from sklearn.model_selection import train_test_split
 
+from src.data.datasets import resolve_spectrogram_paths
 from src.data.datasets.ssl import (
     SimCLRDataset,
     SimCLREvalDataset,
@@ -123,6 +124,10 @@ class SimCLRExperimentTrainer(BaseTrainer):
                 f"Dataset has {n_rows} rows < batch_size={batch_size}."
             )
 
+        spectrogram_dir = data_cfg.get("processed_npy_dir")
+        if spectrogram_dir is not None:
+            df = resolve_spectrogram_paths(df, spectrogram_dir)
+
         train_df, val_df = train_test_split(
             df, test_size=val_fraction, random_state=seed
         )
@@ -150,6 +155,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
             window_config=window_config,
             acoustic_aug_config=self.config["acoustic_augmentation"],
             spec_aug_config=self._get_augmentation_config(),
+            spectrogram_dir=spectrogram_dir,
         )
         val_dataset = SimCLRDataset(
             df=val_df,
@@ -161,6 +167,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
             window_config={"strategy": "sliding", "stride": segment_size},
             acoustic_aug_config=self.config["acoustic_augmentation"],
             spec_aug_config=self._get_augmentation_config(),
+            spectrogram_dir=spectrogram_dir,
         )
 
         loader_kw = dict(
@@ -242,6 +249,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
                         float(self.config["audio"]["sr"])
                         / float(self.config["audio"]["hop_length"])
                     ),
+                    spectrogram_dir=spectrogram_dir,
                 )
 
                 train_eval_ds = SimCLREvalDataset(

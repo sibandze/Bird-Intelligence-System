@@ -91,9 +91,9 @@ data:
   recording_id_column: "rc_id"
 
   # Fallback recording-id column, used when `recording_id_column` is
-  # not present in the metadata CSV. `local_spectrogram_path` is unique
-  # per recording file (one path per rc_id).
-  recording_id_fallback_column: "local_spectrogram_path"
+  # not present in the metadata CSV. `spectrogram_filename` is unique
+  # per recording file (one filename per rc_id).
+  recording_id_fallback_column: "spectrogram_filename"
 
   # ── I/O ──────────────────────────────────────────────────────────────
   # If true, np.load(..., mmap_mode="r") for lazy reads.

@@ -1,6 +1,6 @@
 # src/data/datasets/__init__.py
 
-from .base import BaseSpectrogramDataset
+from .base import BaseSpectrogramDataset, resolve_spectrogram_paths
 from .ssl import (
     SSLBirdSongDataset,
     SimCLRDataset,
@@ -14,6 +14,7 @@ from .supervised import SupervisedBirdSongDataset
 
 __all__ = [
     "BaseSpectrogramDataset",
+    "resolve_spectrogram_paths",
     "SSLBirdSongDataset",
     "SimCLRDataset",
     "BYOLDataset",

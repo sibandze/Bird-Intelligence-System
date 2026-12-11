@@ -1,6 +1,8 @@
 # src/data/datasets/base.py
 
-import random
+from pathlib import Path
+from typing import Optional, Union
+
 import numpy as np
 import pandas as pd
 import torch
@@ -13,6 +15,35 @@ from ..windowing import (
     WindowIndex,
 )
 from ..augmentations import AugmentationPipeline
+
+
+def resolve_spectrogram_paths(
+    df: pd.DataFrame,
+    processed_npy_dir: Union[str, Path],
+) -> pd.DataFrame:
+    """Populate ``local_spectrogram_path`` from ``processed_npy_dir`` and ``spectrogram_filename``.
+
+    Recomputes ``local_spectrogram_path`` whenever ``spectrogram_filename`` is
+    present so metadata CSVs remain portable across environments (and any stale
+    absolute paths from another machine are replaced). Returns ``df`` unchanged
+    when ``spectrogram_filename`` is absent and ``local_spectrogram_path`` is
+    already present (e.g. legacy or mock DataFrames).
+    """
+    if "spectrogram_filename" not in df.columns:
+        if "local_spectrogram_path" in df.columns:
+            return df
+        raise KeyError(
+            "Metadata DataFrame must contain 'spectrogram_filename' "
+            "(or legacy 'local_spectrogram_path')."
+        )
+    base_dir = Path(processed_npy_dir)
+    out = df.copy()
+    out["local_spectrogram_path"] = out["spectrogram_filename"].map(
+        lambda name: str(base_dir / str(name))
+        if pd.notna(name) and str(name).strip()
+        else name
+    )
+    return out
 
 
 class BaseSpectrogramDataset(Dataset):
@@ -32,12 +63,16 @@ class BaseSpectrogramDataset(Dataset):
         max_db: float,
         window_config: dict,  # ← required now
         train: bool = True,
+        spectrogram_dir: Optional[Union[str, Path]] = None,
     ):
         self.df = df.reset_index(drop=True)
         self.segment_size = segment_size
         self.min_db = min_db
         self.max_db = max_db
         self.train = train
+        self.spectrogram_dir = (
+            Path(spectrogram_dir) if spectrogram_dir is not None else None
+        )
         self.epoch = 0
 
         # Initialize augmentation pipeline
@@ -46,6 +81,23 @@ class BaseSpectrogramDataset(Dataset):
         self.window_strategy: BaseWindowStrategy = build_window_strategy(window_config)
 
         self._rebuild_window_index()
+
+    def _resolve_spectrogram_path(self, row: pd.Series) -> Path:
+        """Resolve the local ``.npy`` spectrogram path for a metadata row."""
+        filename = row.get("spectrogram_filename")
+        if (
+            self.spectrogram_dir is not None
+            and pd.notna(filename)
+            and str(filename).strip()
+        ):
+            return self.spectrogram_dir / str(filename)
+        legacy_path = row.get("local_spectrogram_path")
+        if pd.notna(legacy_path) and str(legacy_path).strip():
+            return Path(legacy_path)
+        raise KeyError(
+            "Cannot locate spectrogram file: provide 'spectrogram_dir' with "
+            "'spectrogram_filename' in the DataFrame, or a 'local_spectrogram_path' column."
+        )
 
     def _get_total_frames(
         self,
@@ -64,7 +116,7 @@ class BaseSpectrogramDataset(Dataset):
 
         # Legacy fallback: load spectrogram to get shape
         # This should rarely happen if pipeline properly computes total_frames
-        mel = load_local_spectrogram(row["local_spectrogram_path"])
+        mel = load_local_spectrogram(self._resolve_spectrogram_path(row))
         return mel.shape[1]
 
     def _rebuild_window_index(self):
@@ -99,7 +151,7 @@ class BaseSpectrogramDataset(Dataset):
 
     def _extract_window_tensor(self, window: WindowIndex) -> torch.Tensor:
         row = self.df.iloc[window.recording_idx]
-        mel = load_local_spectrogram(row["local_spectrogram_path"])
+        mel = load_local_spectrogram(self._resolve_spectrogram_path(row))
 
         mel = self._normalize(mel)
         T = mel.shape[1]

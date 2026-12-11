@@ -32,6 +32,7 @@ from src.utils.configs import (
 from experiments.sweep_configs import SWEEP_SUITES
 
 from src.data.canonical_species import canonical_species
+from src.data.datasets import resolve_spectrogram_paths
 from src.trainers import SupervisedTransformerExperimentTrainer
 from src.trainers import SimCLRExperimentTrainer
 
@@ -160,6 +161,9 @@ class ExperimentManager:
         print(f"✓ Loaded {len(full_df)} samples from {csv_path}")
 
         data_cfg = self.base_config["data"]
+        full_df = resolve_spectrogram_paths(
+            full_df, data_cfg["processed_npy_dir"]
+        )
         label_col = data_cfg["label_column"]
 
         # ── Label column check (mode-aware) ────────────────────────────

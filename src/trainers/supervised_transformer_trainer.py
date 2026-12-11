@@ -258,6 +258,7 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
                 )
 
         # ── Build datasets ─────────────────────────────────────────────
+        spectrogram_dir = data_cfg.get("processed_npy_dir")
         train_dataset = SupervisedBirdSongDataset(
             df=train_df,
             label_column=label_col,
@@ -267,6 +268,7 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
             min_db=self.config["audio"]["min_db"],
             max_db=self.config["audio"]["max_db"],
             window_config=window_config,
+            spectrogram_dir=spectrogram_dir,
         )
 
         self.label_to_idx = train_dataset.label_to_idx
@@ -293,6 +295,7 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
                 max_db=self.config["audio"]["max_db"],
                 window_config=eval_window_config,
                 return_recording_id=True,
+                spectrogram_dir=spectrogram_dir,
             )
 
         test_dataset = None
@@ -307,6 +310,7 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
                 max_db=self.config["audio"]["max_db"],
                 window_config=eval_window_config,
                 return_recording_id=True,
+                spectrogram_dir=spectrogram_dir,
             )
 
         loader_kw = dict(
