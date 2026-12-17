@@ -82,7 +82,7 @@ data:
   # land in the same split).
   split_by_individual: true
   # Columns that together identify an individual.
-  individual_id_columns: ["recordist", "date", "location"]
+  individual_id_columns: ["recordist", "date", "country"]
   val_fraction: 0.2
   test_fraction: 0.0
 
