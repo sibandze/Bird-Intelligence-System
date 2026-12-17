@@ -351,3 +351,64 @@ def test_trainers_accept_portable_dataframe_without_absolute_paths(tmp_path):
     ex, ey, erids = next(iter(ssl_trainer.val_eval_loader))
     assert ex.shape[1:] == (128, 128)
     assert len(erids) == ex.shape[0]
+
+
+def test_run_pipeline_preserves_and_normalizes_optional_metadata(tmp_path):
+    """Source columns like recordist_name/Date/Country map to recordist/date/country."""
+    raw_dir = tmp_path / "raw_audio"
+    npy_dir = tmp_path / "processed_spectrograms"
+    meta_dir = tmp_path / "metadata"
+    source_csv = tmp_path / "birds_voices.csv"
+
+    pd.DataFrame(
+        [
+            {
+                "common_name": "Common Ostrich",
+                "scientific_name": "Struthio camelus australis",
+                "recordist_name": "Frank Lambert",
+                "recording_length": "0:53",
+                "Date": "2019-10-30",
+                "TYPE": "call",
+                "xc_id": "XC516153",
+                "Time": "08:05",
+                "Country": "South Africa",
+                "Download_link": "https://xeno-canto.org/516153/download",
+            }
+        ]
+    ).to_csv(source_csv, index=False)
+
+    cached_name = "XC516153_sr32000_nfft2048_hop512_nmel128.npy"
+    _write_dummy_npy(npy_dir / cached_name, n_frames=3349)
+
+    config = {
+        "data": {
+            "data_csv": str(source_csv),
+            "raw_audio_dir": str(raw_dir),
+            "processed_npy_dir": str(npy_dir),
+            "metadata_dir": str(meta_dir),
+            "raw_label_column": "scientific_name",
+            "label_column": "canonical_species",
+            "canonicalize_species": True,
+        },
+        "audio": {
+            "sr": 32000,
+            "n_fft": 2048,
+            "hop_length": 512,
+            "n_mels": 128,
+        },
+    }
+
+    run_data_pipeline(config)
+
+    out_csv = meta_dir / "metadata_sr32000_nfft2048_hop512_nmel128.csv"
+    out_df = pd.read_csv(out_csv)
+
+    assert len(out_df) == 1
+    assert out_df["recordist"].iloc[0] == "Frank Lambert"
+    assert out_df["date"].iloc[0] == "2019-10-30"
+    assert out_df["country"].iloc[0] == "South Africa"
+    assert out_df["canonical_species"].iloc[0] == "Struthio camelus"
+    assert "recordist_name" not in out_df.columns
+    assert "Date" not in out_df.columns
+    assert "Country" not in out_df.columns
+

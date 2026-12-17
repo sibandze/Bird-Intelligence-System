@@ -41,10 +41,10 @@ from .canonical_species import canonical_species
 # Required in the source CSV; abort if any are missing.
 _REQUIRED_SOURCE_COLUMNS = ("common_name", "Download_link", "xc_id")
 
-# Optional — preserved in the output CSV if present. These are needed by
-# downstream split-by-individual logic; if a source CSV doesn't have
-# them, split-by-individual will fall back to per-recording split with
-# a warning.
+# Optional — preserved in the output CSV if present (normalized to canonical
+# lowercase names). These are needed by downstream split-by-individual logic;
+# if a source CSV doesn't have them, split-by-individual will fall back to
+# per-recording split with a warning.
 _OPTIONAL_SOURCE_COLUMNS = (
     "recordist",
     "date",
@@ -53,6 +53,41 @@ _OPTIONAL_SOURCE_COLUMNS = (
     "latitude",
     "longitude",
 )
+
+# Canonical output name -> accepted source column aliases (checked in priority
+# order, matching exact names first and then case-insensitive variants).
+_OPTIONAL_COLUMN_ALIASES = {
+    "recordist": ("recordist", "recordist_name"),
+    "date": ("date",),
+    "location": ("location",),
+    "country": ("country",),
+    "latitude": ("latitude",),
+    "longitude": ("longitude",),
+}
+
+
+def _resolve_optional_columns(
+    src_df: pd.DataFrame, excluded: set[str]
+) -> dict[str, str]:
+    """Map canonical optional column names to matching columns in ``src_df``."""
+    lower_to_col: dict[str, str] = {}
+    for col in src_df.columns:
+        lower_to_col.setdefault(col.lower(), col)
+
+    resolved: dict[str, str] = {}
+    for target in _OPTIONAL_SOURCE_COLUMNS:
+        if target in excluded:
+            continue
+        aliases = _OPTIONAL_COLUMN_ALIASES.get(target, (target,))
+        for alias in aliases:
+            if alias in src_df.columns and alias not in excluded:
+                resolved[target] = alias
+                break
+            matched = lower_to_col.get(alias.lower())
+            if matched is not None and matched not in excluded:
+                resolved[target] = matched
+                break
+    return resolved
 
 
 def get_spectrogram_frames(npy_path: str) -> int:
@@ -169,12 +204,15 @@ def run_data_pipeline(config):
             f"Check data.raw_label_column and the CSV schema."
         )
 
-    optional_present = [c for c in _OPTIONAL_SOURCE_COLUMNS if c in src_df.columns]
-    keep_cols = list(_REQUIRED_SOURCE_COLUMNS) + [raw_label_col] + optional_present
+    required_cols = list(_REQUIRED_SOURCE_COLUMNS) + [raw_label_col]
+    optional_map = _resolve_optional_columns(src_df, excluded=set(required_cols))
+    keep_cols = required_cols + list(optional_map.values())
+    rename_map = {src: dst for dst, src in optional_map.items() if src != dst}
 
     n_before = len(src_df)
     df = (
         src_df[keep_cols]
+        .rename(columns=rename_map)
         .dropna(subset=["Download_link", "xc_id", raw_label_col])
         .reset_index(drop=True)
     )
