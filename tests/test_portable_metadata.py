@@ -1,12 +1,19 @@
 # tests/test_portable_metadata.py
 """Tests for environment-portable metadata CSVs and runtime path resolution."""
 
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 import pytest
+
+# Ensure the repo root is importable when tests are run directly
+# (e.g. `pytest tests/test_ssl_data_pipeline.py` without `PYTHONPATH=.`).
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 from experiments.experiment_runner import ExperimentManager
 from src.data.datasets import (
