@@ -71,16 +71,19 @@ class SSLBirdSongDataset(BaseSpectrogramDataset):
 
 class SimCLRDataset(SSLBirdSongDataset):
     """SimCLR Specific Dataset Adapter."""
+
     pass
 
 
 class BYOLDataset(SSLBirdSongDataset):
     """BYOL Specific Dataset Adapter."""
+
     pass
 
 
 class MoCoDataset(SSLBirdSongDataset):
     """MoCo Specific Dataset Adapter."""
+
     pass
 
 
@@ -164,14 +167,11 @@ class SimCLREvalDataset(BaseSpectrogramDataset):
             )
         if window_strategy == "uniform" and windows_per_recording < 1:
             raise ValueError(
-                f"windows_per_recording must be >= 1, "
-                f"got {windows_per_recording}"
+                f"windows_per_recording must be >= 1, " f"got {windows_per_recording}"
             )
         if adaptive:
             if window_strategy != "uniform":
-                raise ValueError(
-                    "adaptive=True requires window_strategy='uniform'"
-                )
+                raise ValueError("adaptive=True requires window_strategy='uniform'")
             if adaptive_min_windows < 1 or adaptive_max_windows < adaptive_min_windows:
                 raise ValueError(
                     f"adaptive budget invalid: min={adaptive_min_windows}, "
@@ -184,8 +184,7 @@ class SimCLREvalDataset(BaseSpectrogramDataset):
                 )
             if frames_per_second is None or frames_per_second <= 0:
                 raise ValueError(
-                    "adaptive=True requires frames_per_second > 0 "
-                    "(sr / hop_length)"
+                    "adaptive=True requires frames_per_second > 0 " "(sr / hop_length)"
                 )
 
         # ── Store attributes BEFORE super().__init__(), because the base
@@ -202,9 +201,7 @@ class SimCLREvalDataset(BaseSpectrogramDataset):
 
         # Force the base to build sliding windows for us to subsample.
         if "segment_size" not in kwargs:
-            raise ValueError(
-                "SimCLREvalDataset requires segment_size kwarg"
-            )
+            raise ValueError("SimCLREvalDataset requires segment_size kwarg")
         seg = kwargs["segment_size"]
         kwargs["window_config"] = {"strategy": "sliding", "stride": seg}
 

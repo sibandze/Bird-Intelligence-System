@@ -39,9 +39,9 @@ def resolve_spectrogram_paths(
     base_dir = Path(processed_npy_dir)
     out = df.copy()
     out["local_spectrogram_path"] = out["spectrogram_filename"].map(
-        lambda name: str(base_dir / str(name))
-        if pd.notna(name) and str(name).strip()
-        else name
+        lambda name: (
+            str(base_dir / str(name)) if pd.notna(name) and str(name).strip() else name
+        )
     )
     return out
 

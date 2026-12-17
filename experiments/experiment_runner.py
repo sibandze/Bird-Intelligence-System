@@ -90,8 +90,7 @@ class ExperimentManager:
         self.mode = mode if mode is not None else exp_cfg["mode"]
         if self.mode not in _VALID_MODES:
             raise ValueError(
-                f"mode must be one of {sorted(_VALID_MODES)}, "
-                f"got {self.mode!r}"
+                f"mode must be one of {sorted(_VALID_MODES)}, " f"got {self.mode!r}"
             )
 
         self.base_seed = seed if seed is not None else exp_cfg["base_seed"]
@@ -161,9 +160,7 @@ class ExperimentManager:
         print(f"✓ Loaded {len(full_df)} samples from {csv_path}")
 
         data_cfg = self.base_config["data"]
-        full_df = resolve_spectrogram_paths(
-            full_df, data_cfg["processed_npy_dir"]
-        )
+        full_df = resolve_spectrogram_paths(full_df, data_cfg["processed_npy_dir"])
         label_col = data_cfg["label_column"]
 
         # ── Label column check (mode-aware) ────────────────────────────
@@ -480,8 +477,7 @@ class ExperimentManager:
 
         if mode not in {"ssl", "supervised"}:
             raise ValueError(
-                f"run_experiment: mode must be 'ssl' or 'supervised', "
-                f"got {mode!r}"
+                f"run_experiment: mode must be 'ssl' or 'supervised', " f"got {mode!r}"
             )
 
         start_time = datetime.now().isoformat()

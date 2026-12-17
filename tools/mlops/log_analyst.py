@@ -240,8 +240,8 @@ class TrainingLogAnalyst:
                 "first_epoch": int(epochs.iloc[0]),
                 "last_epoch": int(epochs.iloc[-1]),
                 "attempts": attempts,
-                "nan_metrics": nan_warn,        # warn-worthy
-                "nan_metrics_all": nan_all,     # full (informational)
+                "nan_metrics": nan_warn,  # warn-worthy
+                "nan_metrics_all": nan_all,  # full (informational)
             },
             "short_history": n < MIN_EPOCHS_FOR_STATS,
         }

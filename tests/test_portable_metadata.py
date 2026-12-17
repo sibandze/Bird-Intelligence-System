@@ -119,17 +119,23 @@ def test_resolve_spectrogram_paths_adds_and_overrides_stale_paths(tmp_path):
     )
     resolved = resolve_spectrogram_paths(portable_df, target_dir)
     assert "local_spectrogram_path" not in portable_df.columns
-    assert resolved["local_spectrogram_path"].iloc[0] == str(target_dir / "XC1_spec.npy")
+    assert resolved["local_spectrogram_path"].iloc[0] == str(
+        target_dir / "XC1_spec.npy"
+    )
 
     stale_df = pd.DataFrame(
         {
             "rc_id": ["XC1"],
             "spectrogram_filename": ["XC1_spec.npy"],
-            "local_spectrogram_path": ["/content/Bird-Intelligence-System/data/XC1_spec.npy"],
+            "local_spectrogram_path": [
+                "/content/Bird-Intelligence-System/data/XC1_spec.npy"
+            ],
         }
     )
     refreshed = resolve_spectrogram_paths(stale_df, target_dir)
-    assert refreshed["local_spectrogram_path"].iloc[0] == str(target_dir / "XC1_spec.npy")
+    assert refreshed["local_spectrogram_path"].iloc[0] == str(
+        target_dir / "XC1_spec.npy"
+    )
 
 
 def test_resolve_spectrogram_paths_legacy_and_error():

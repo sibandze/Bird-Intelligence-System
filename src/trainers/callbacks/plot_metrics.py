@@ -131,11 +131,7 @@ class PlotMetricsCallback(Callback):
 
         for ax, metric in zip(flat, metrics):
             values = [h.get(metric) for h in self.history]
-            pairs = [
-                (e, v)
-                for e, v in zip(epochs, values)
-                if _is_finite_number(v)
-            ]
+            pairs = [(e, v) for e, v in zip(epochs, values) if _is_finite_number(v)]
             if not pairs:
                 continue
             clean_epochs, clean_values = zip(*pairs)

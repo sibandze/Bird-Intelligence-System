@@ -120,9 +120,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
 
         n_rows = len(df)
         if n_rows < batch_size:
-            raise ValueError(
-                f"Dataset has {n_rows} rows < batch_size={batch_size}."
-            )
+            raise ValueError(f"Dataset has {n_rows} rows < batch_size={batch_size}.")
 
         spectrogram_dir = data_cfg.get("processed_npy_dir")
         if spectrogram_dir is not None:
@@ -199,9 +197,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
             recording_col = fallback_col
 
         has_labels = (
-            knn_enabled
-            and label_col in df.columns
-            and df[label_col].notna().any()
+            knn_enabled and label_col in df.columns and df[label_col].notna().any()
         )
         has_recording_ids = recording_col in df.columns
 
@@ -209,12 +205,8 @@ class SimCLRExperimentTrainer(BaseTrainer):
         self.val_eval_loader = None
 
         if knn_enabled and has_labels and has_recording_ids:
-            train_eval_df = train_df[
-                train_df[label_col].notna()
-            ].reset_index(drop=True)
-            val_eval_df = val_df[
-                val_df[label_col].notna()
-            ].reset_index(drop=True)
+            train_eval_df = train_df[train_df[label_col].notna()].reset_index(drop=True)
+            val_eval_df = val_df[val_df[label_col].notna()].reset_index(drop=True)
 
             train_species = set(train_eval_df[label_col].unique())
             val_eval_df = val_eval_df[
@@ -255,9 +247,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
                 train_eval_ds = SimCLREvalDataset(
                     df=train_eval_df, **eval_dataset_kwargs
                 )
-                val_eval_ds = SimCLREvalDataset(
-                    df=val_eval_df, **eval_dataset_kwargs
-                )
+                val_eval_ds = SimCLREvalDataset(df=val_eval_df, **eval_dataset_kwargs)
 
                 eval_loader_kw = dict(
                     batch_size=batch_size,
@@ -297,9 +287,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
                 reason = f"no non-null labels in {label_col!r}"
             else:
                 reason = f"recording_id_column={recording_col!r} absent from df"
-            logger.info(
-                "SimCLR: k-NN eval disabled (%s); monitoring val_loss.", reason
-            )
+            logger.info("SimCLR: k-NN eval disabled (%s); monitoring val_loss.", reason)
 
         # ── Upgrade monitor & rebuild callbacks if k-NN is available ───
         if self._user_callbacks is None and self.val_eval_loader is not None:
@@ -508,8 +496,6 @@ class SimCLRExperimentTrainer(BaseTrainer):
             "best_val_knn_acc": best_val_knn_acc,
             "val_knn_acc": self._last_val_metrics.get("val_knn_acc"),
             "val_knn_macro_f1": self._last_val_metrics.get("val_knn_macro_f1"),
-            "val_knn_balanced_acc": self._last_val_metrics.get(
-                "val_knn_balanced_acc"
-            ),
+            "val_knn_balanced_acc": self._last_val_metrics.get("val_knn_balanced_acc"),
             "best_epoch": self.best_epoch,
         }
