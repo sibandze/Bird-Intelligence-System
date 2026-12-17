@@ -278,7 +278,7 @@ def test_trainers_accept_portable_dataframe_without_absolute_paths(tmp_path):
                 "total_frames": 192,
                 "recordist": f"rec_{i}",
                 "date": "2020-01-01",
-                "location": "loc",
+                "country": "loc",
             }
         )
     portable_df = pd.DataFrame(rows)
@@ -289,7 +289,7 @@ def test_trainers_accept_portable_dataframe_without_absolute_paths(tmp_path):
             "processed_npy_dir": str(npy_dir),
             "label_column": "canonical_species",
             "split_by_individual": True,
-            "individual_id_columns": ["recordist", "date", "location"],
+            "individual_id_columns": ["recordist", "date", "country"],
             "val_fraction": 0.34,
             "test_fraction": 0.0,
             "recording_id_column": "rc_id",
@@ -411,4 +411,3 @@ def test_run_pipeline_preserves_and_normalizes_optional_metadata(tmp_path):
     assert "recordist_name" not in out_df.columns
     assert "Date" not in out_df.columns
     assert "Country" not in out_df.columns
-
