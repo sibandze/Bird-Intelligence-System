@@ -26,3 +26,5 @@
 #     smoothing_window: 1
 #     min_delta: 0.0
 #     early_stop_below_lr: null
+data:
+  test_fraction: 0.15
