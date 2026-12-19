@@ -11,7 +11,8 @@
   "enable_internet": true,
   "keywords": [],
   "dataset_sources": [
-    "nsibandze/bird-intelligence-system-data"
+    "nsibandze/bird-intelligence-system-data",
+    "nsibandze/bis-secrets"
   ],
   "kernel_sources": [],
   "competition_sources": [],
