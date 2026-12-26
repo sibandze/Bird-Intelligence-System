@@ -5,7 +5,7 @@
 # Default values for every configurable setting in the codebase.
 #
 # Precedence (lowest → highest):
-#   1. This file                              (defaults)
+#   1. This file                              (defaults)                                                                                                                              
 #   2. configs/config.yaml                    (user overrides)
 #   3. Per-run hyperparams (sweep / CLI / --quick)
 # =============================================================================
@@ -244,6 +244,8 @@ ssl:
   # Runs only when species labels are available.
   knn_eval:
     enabled: true
+
+    apply_layer_norm: true
 
     # Evaluation frequency (epochs) and neighbor count.
     every_n_epochs: 5
