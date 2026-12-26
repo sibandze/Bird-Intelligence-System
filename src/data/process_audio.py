@@ -67,11 +67,14 @@ def preprocess_and_save(
     return True
 
 
-def load_local_spectrogram(npy_path: Union[str, Path]) -> np.ndarray:
+def load_local_spectrogram(
+    npy_path: Union[str, Path],
+    mmap_mode: Optional[str] = "r",
+) -> np.ndarray:
     npy_path = Path(npy_path)
     if not npy_path.exists():
         raise FileNotFoundError(f"Spectrogram not found: {npy_path}")
-    return np.load(npy_path)
+    return np.load(npy_path, mmap_mode=mmap_mode)
 
 
 def visualize_mel_spectrogram(

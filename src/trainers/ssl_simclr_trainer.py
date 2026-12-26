@@ -6,8 +6,8 @@ from typing import Dict, Any, List, Optional
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from sklearn.model_selection import train_test_split
 
+from src.data.splitting import groupwise_split
 from src.data.datasets import resolve_spectrogram_paths
 from src.data.datasets.ssl import (
     SimCLRDataset,
@@ -67,7 +67,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
     # ------------------------------------------------------------------ #
     # Default callbacks
     # ------------------------------------------------------------------ #
-    def _get_default_callbacks(self) -> List[Callback]:
+    def _get_default_callbacks(self, eval_every_n_epochs: int = 1) -> List[Callback]:
         return [
             EarlyStoppingCallback(
                 monitor=self.best_monitor,
@@ -75,6 +75,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
                 patience=self.config["training"]["patience"],
                 min_delta=self.config["training"]["min_delta"],
                 below_lr=self.config["training"]["early_stop_below_lr"],
+                every_n_epochs=eval_every_n_epochs,
             ),
             JSONLoggerCallback(self.run_dir),
             PlotMetricsCallback(self.run_dir),
@@ -126,8 +127,41 @@ class SimCLRExperimentTrainer(BaseTrainer):
         if spectrogram_dir is not None:
             df = resolve_spectrogram_paths(df, spectrogram_dir)
 
-        train_df, val_df = train_test_split(
-            df, test_size=val_fraction, random_state=seed
+        test_fraction = float(data_cfg.get("test_fraction", 0.0))
+        label_col = data_cfg["label_column"]
+        mmap_spectrograms = bool(data_cfg.get("mmap_spectrograms", True))
+
+        train_df, val_df, test_df, using_individuals = groupwise_split(
+            df,
+            val_fraction=val_fraction,
+            test_fraction=test_fraction,
+            seed=seed,
+            split_by_individual=bool(data_cfg["split_by_individual"]),
+            individual_cols=data_cfg["individual_id_columns"],
+            label_column=label_col if label_col in df.columns else None,
+        )
+        if len(val_df) == 0 and label_col in df.columns:
+            logger.warning(
+                "SSL: label-stratified groupwise split produced empty val split "
+                "(all classes had too few units); falling back to unstratified "
+                "groupwise split."
+            )
+            train_df, val_df, test_df, using_individuals = groupwise_split(
+                df,
+                val_fraction=val_fraction,
+                test_fraction=test_fraction,
+                seed=seed,
+                split_by_individual=bool(data_cfg["split_by_individual"]),
+                individual_cols=data_cfg["individual_id_columns"],
+                label_column=None,
+            )
+        unit_kind = "individual" if using_individuals else "recording"
+        logger.info(
+            "SSL groupwise split (%s): train=%d val=%d test=%d rows",
+            unit_kind,
+            len(train_df),
+            len(val_df),
+            len(test_df),
         )
 
         if len(train_df) < batch_size:
@@ -154,6 +188,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
             acoustic_aug_config=self.config["acoustic_augmentation"],
             spec_aug_config=self._get_augmentation_config(),
             spectrogram_dir=spectrogram_dir,
+            mmap_spectrograms=mmap_spectrograms,
         )
         val_dataset = SimCLRDataset(
             df=val_df,
@@ -166,6 +201,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
             acoustic_aug_config=self.config["acoustic_augmentation"],
             spec_aug_config=self._get_augmentation_config(),
             spectrogram_dir=spectrogram_dir,
+            mmap_spectrograms=mmap_spectrograms,
         )
 
         loader_kw = dict(
@@ -242,6 +278,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
                         / float(self.config["audio"]["hop_length"])
                     ),
                     spectrogram_dir=spectrogram_dir,
+                    mmap_spectrograms=mmap_spectrograms,
                 )
 
                 train_eval_ds = SimCLREvalDataset(
@@ -249,10 +286,12 @@ class SimCLRExperimentTrainer(BaseTrainer):
                 )
                 val_eval_ds = SimCLREvalDataset(df=val_eval_df, **eval_dataset_kwargs)
 
+                eval_num_workers = int(knn_cfg.get("num_workers", num_workers))
                 eval_loader_kw = dict(
                     batch_size=batch_size,
-                    num_workers=0,
+                    num_workers=eval_num_workers,
                     pin_memory=(self.device.type == "cuda"),
+                    persistent_workers=eval_num_workers > 0,
                     collate_fn=simclr_eval_collate_fn,
                 )
                 self.train_eval_loader = DataLoader(
@@ -298,7 +337,9 @@ class SimCLRExperimentTrainer(BaseTrainer):
             knn_k = int(knn_cfg["k"])
             every_n = int(knn_cfg["every_n_epochs"])
 
-            base_cbs = self._get_default_callbacks()  # picks up new monitor
+            base_cbs = self._get_default_callbacks(
+                eval_every_n_epochs=every_n
+            )  # picks up new monitor + eval cadence
             base_cbs.append(
                 SSLKNNEvalCallback(
                     train_eval_loader=self.train_eval_loader,

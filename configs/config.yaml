@@ -28,3 +28,6 @@
 #     early_stop_below_lr: null
 data:
   test_fraction: 0.15
+
+training:
+  early_stop_below_lr: null

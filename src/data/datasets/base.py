@@ -64,12 +64,14 @@ class BaseSpectrogramDataset(Dataset):
         window_config: dict,  # ← required now
         train: bool = True,
         spectrogram_dir: Optional[Union[str, Path]] = None,
+        mmap_spectrograms: bool = True,
     ):
         self.df = df.reset_index(drop=True)
         self.segment_size = segment_size
         self.min_db = min_db
         self.max_db = max_db
         self.train = train
+        self.mmap_spectrograms = bool(mmap_spectrograms)
         self.spectrogram_dir = (
             Path(spectrogram_dir) if spectrogram_dir is not None else None
         )
@@ -99,6 +101,13 @@ class BaseSpectrogramDataset(Dataset):
             "'spectrogram_filename' in the DataFrame, or a 'local_spectrogram_path' column."
         )
 
+    def _load_spectrogram(self, row: pd.Series) -> np.ndarray:
+        mmap_mode = "r" if self.mmap_spectrograms else None
+        return load_local_spectrogram(
+            self._resolve_spectrogram_path(row),
+            mmap_mode=mmap_mode,
+        )
+
     def _get_total_frames(
         self,
         row: pd.Series,
@@ -114,9 +123,9 @@ class BaseSpectrogramDataset(Dataset):
         if "total_frames" in row and not pd.isna(row["total_frames"]):
             return int(row["total_frames"])
 
-        # Legacy fallback: load spectrogram to get shape
+        # Legacy fallback: load spectrogram header/array to get shape
         # This should rarely happen if pipeline properly computes total_frames
-        mel = load_local_spectrogram(self._resolve_spectrogram_path(row))
+        mel = self._load_spectrogram(row)
         return mel.shape[1]
 
     def _rebuild_window_index(self):
@@ -149,22 +158,27 @@ class BaseSpectrogramDataset(Dataset):
     def __len__(self) -> int:
         return len(self.windows)
 
-    def _extract_window_tensor(self, window: WindowIndex) -> torch.Tensor:
-        row = self.df.iloc[window.recording_idx]
-        mel = load_local_spectrogram(self._resolve_spectrogram_path(row))
+    def _extract_window_tensor(
+        self,
+        window: WindowIndex,
+        mel: Optional[np.ndarray] = None,
+    ) -> torch.Tensor:
+        if mel is None:
+            row = self.df.iloc[window.recording_idx]
+            mel = self._load_spectrogram(row)
 
-        mel = self._normalize(mel)
         T = mel.shape[1]
-
         if T <= self.segment_size:
             pad = self.segment_size - T
+            mel_norm = self._normalize(mel)
             mel_crop = np.pad(
-                mel, ((0, 0), (0, pad)), mode="constant", constant_values=0.0
-            ).astype(mel.dtype)
+                mel_norm, ((0, 0), (0, pad)), mode="constant", constant_values=0.0
+            ).astype(mel_norm.dtype, copy=False)
         else:
-            mel_crop = mel[:, window.start_frame : window.end_frame]
+            # Slice before normalizing so mmap-backed recordings only read the window.
+            mel_crop = self._normalize(mel[:, window.start_frame : window.end_frame])
 
-        tensor = torch.from_numpy(mel_crop).float()
+        tensor = torch.from_numpy(np.ascontiguousarray(mel_crop)).float()
         return tensor
 
     def _normalize(

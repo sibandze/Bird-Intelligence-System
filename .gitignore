@@ -251,3 +251,6 @@ experiments/.cache/
 *.swp
 *.swo
 *~
+
+# Local prompt / notes
+prompt.md

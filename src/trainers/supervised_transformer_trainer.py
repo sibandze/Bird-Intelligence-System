@@ -13,6 +13,7 @@ from sklearn.metrics import f1_score
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from src.data.splitting import build_split_units
 from src.data.datasets import SupervisedBirdSongDataset
 from src.evaluation.metrics_collector import MetricsCollector
 from src.models import SupervisedTransformer
@@ -52,34 +53,6 @@ def aggregate_recordings(logits_all, labels_all, recording_ids_all):
     rec_targets = torch.tensor(rec_targets, dtype=torch.long)
     rec_logits = torch.stack(rec_logits, dim=0)
     return rec_ids, rec_targets, rec_logits
-
-
-def _build_split_units(
-    df: pd.DataFrame,
-    split_by_individual: bool,
-    individual_cols: List[str],
-) -> pd.Series:
-    """Return a per-row unit ID used for groupwise splitting.
-
-    When ``split_by_individual`` is true and at least one column from
-    ``individual_cols`` exists in ``df``, the unit is a composite of
-    those columns — recordings sharing a unit are treated as the same
-    individual/session and always land in the same split. Otherwise the
-    unit is the DataFrame index (per-recording split).
-    """
-    if split_by_individual:
-        available = [c for c in individual_cols if c in df.columns]
-        if not available:
-            warnings.warn(
-                f"data.split_by_individual=true but none of "
-                f"{individual_cols} exist in the DataFrame. "
-                f"Falling back to per-recording split. Val accuracy will "
-                f"overstate cross-individual generalization.",
-                stacklevel=2,
-            )
-        else:
-            return df[available].astype(str).agg("|".join, axis=1)
-    return df.index.astype(str)
 
 
 class SupervisedTransformerExperimentTrainer(BaseTrainer):
@@ -165,13 +138,10 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
         df = df.reset_index(drop=True).copy()
 
         # ── Build split units (individuals or recordings) ──────────────
-        df["_split_unit"] = _build_split_units(
+        df["_split_unit"], using_individuals = build_split_units(
             df,
             split_by_individual=data_cfg["split_by_individual"],
             individual_cols=data_cfg["individual_id_columns"],
-        )
-        using_individuals = data_cfg["split_by_individual"] and any(
-            c in df.columns for c in data_cfg["individual_id_columns"]
         )
 
         # ── Route classes with too few units to train-only ─────────────
@@ -259,6 +229,7 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
 
         # ── Build datasets ─────────────────────────────────────────────
         spectrogram_dir = data_cfg.get("processed_npy_dir")
+        mmap_spectrograms = bool(data_cfg.get("mmap_spectrograms", True))
         train_dataset = SupervisedBirdSongDataset(
             df=train_df,
             label_column=label_col,
@@ -269,6 +240,7 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
             max_db=self.config["audio"]["max_db"],
             window_config=window_config,
             spectrogram_dir=spectrogram_dir,
+            mmap_spectrograms=mmap_spectrograms,
         )
 
         self.label_to_idx = train_dataset.label_to_idx
@@ -296,6 +268,7 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
                 window_config=eval_window_config,
                 return_recording_id=True,
                 spectrogram_dir=spectrogram_dir,
+                mmap_spectrograms=mmap_spectrograms,
             )
 
         test_dataset = None
@@ -311,6 +284,7 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
                 window_config=eval_window_config,
                 return_recording_id=True,
                 spectrogram_dir=spectrogram_dir,
+                mmap_spectrograms=mmap_spectrograms,
             )
 
         loader_kw = dict(

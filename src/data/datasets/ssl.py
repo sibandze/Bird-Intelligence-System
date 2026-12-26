@@ -51,16 +51,18 @@ class SSLBirdSongDataset(BaseSpectrogramDataset):
             )
         )
 
-    def _generate_view(self, window) -> torch.Tensor:
-        view = self._extract_window_tensor(window)
+    def _generate_view(self, window, mel: np.ndarray = None) -> torch.Tensor:
+        view = self._extract_window_tensor(window, mel=mel)
         if self.apply_augmentation:
             view = self.aug_pipeline(view)
         return view
 
     def __getitem__(self, idx: int):
         window = self.windows[idx]
-        x1 = self._generate_view(window)
-        x2 = self._generate_view(window)
+        row = self.df.iloc[window.recording_idx]
+        mel = self._load_spectrogram(row)
+        x1 = self._generate_view(window, mel=mel)
+        x2 = self._generate_view(window, mel=mel)
         return x1, x2
 
 

@@ -1,5 +1,6 @@
 # src/trainers/callbacks/early_stopping.py
 import logging
+import math
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -47,6 +48,7 @@ class EarlyStoppingCallback(Callback):
         patience: int = 15,
         min_delta: float = 0.0,
         below_lr: Optional[float] = None,
+        every_n_epochs: int = 1,
     ):
         if mode not in {"min", "max"}:
             raise ValueError(f"mode must be 'min' or 'max', got {mode!r}")
@@ -55,6 +57,14 @@ class EarlyStoppingCallback(Callback):
             raise ValueError(f"patience must be a positive integer, got {patience!r}")
         if patience <= 0:
             raise ValueError(f"patience must be positive, got {patience}")
+        if isinstance(every_n_epochs, bool) or not isinstance(every_n_epochs, int):
+            raise ValueError(
+                f"every_n_epochs must be a positive integer, got {every_n_epochs!r}"
+            )
+        if every_n_epochs <= 0:
+            raise ValueError(
+                f"every_n_epochs must be positive, got {every_n_epochs}"
+            )
 
         if isinstance(min_delta, bool) or not isinstance(min_delta, (int, float)):
             raise ValueError(
@@ -74,6 +84,8 @@ class EarlyStoppingCallback(Callback):
         self.monitor = monitor
         self.mode = mode
         self.patience = patience
+        self.every_n_epochs = every_n_epochs
+        self.effective_patience = math.ceil(patience / every_n_epochs)
         self.min_delta = float(min_delta)
         self.below_lr = float(below_lr) if below_lr is not None else None
         self.best_score: Optional[float] = None
@@ -108,7 +120,7 @@ class EarlyStoppingCallback(Callback):
             return
 
         self.patience_counter += 1
-        if self.patience_counter < self.patience:
+        if self.patience_counter < self.effective_patience:
             return
 
         # ── Patience exhausted. Optional LR-phase gate. ────────────────
@@ -146,10 +158,19 @@ class EarlyStoppingCallback(Callback):
                             self._deferred_warned = True
                         return
 
-        print(
-            f"\n ⏹ Early stopping triggered! "
-            f"No improvement in '{self.monitor}' for {self.patience} epochs."
-        )
+        if self.every_n_epochs > 1:
+            print(
+                f"\n ⏹ Early stopping triggered! "
+                f"No improvement in '{self.monitor}' for "
+                f"{self.patience_counter} evals "
+                f"(~{self.patience_counter * self.every_n_epochs} epochs, "
+                f"patience={self.patience} epochs / every_n_epochs={self.every_n_epochs})."
+            )
+        else:
+            print(
+                f"\n ⏹ Early stopping triggered! "
+                f"No improvement in '{self.monitor}' for {self.patience} epochs."
+            )
         trainer.request_stop()
 
     def state_dict(self) -> Dict[str, Any]:
