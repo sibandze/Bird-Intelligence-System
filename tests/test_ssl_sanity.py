@@ -137,14 +137,16 @@ def test_embedding_extraction():
         z = model(x)
         h = model.encode(x)
 
-    # Projections are L2-normalized
+    # Projections have projection dim (64) and are L2-normalized
+    assert z.shape == (4, 64)
     norms = z.norm(dim=1)
     assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5)
 
-    # Raw embeddings have encoder dim (128) and are not normalized
+    # Raw embeddings have encoder dim (128) and are not L2-normalized
     assert h.shape == (4, 128)
-    assert h.norm(dim=1).min() > 0
-    assert not torch.allclose(h, z)
+    h_norms = h.norm(dim=1)
+    assert h_norms.min() > 0
+    assert not torch.allclose(h_norms, torch.ones_like(h_norms), atol=1e-5)
 
     # A linear classifier head can be attached (shape-consistent)
     classifier = torch.nn.Linear(128, 10)
