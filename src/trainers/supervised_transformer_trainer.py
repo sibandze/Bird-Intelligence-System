@@ -1,6 +1,7 @@
 # src/trainers/supervised_transformer_trainer.py
 
 import json
+import math
 import warnings
 from typing import Dict, Any, List
 from collections import defaultdict
@@ -354,7 +355,8 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
         correct = 0
         total = 0
         grad_sum = 0.0
-        n_batches = 0
+        n_grad_steps = 0
+        skipped_steps = 0
 
         for batch_idx, (mel_segments, labels) in enumerate(
             tqdm(
@@ -374,8 +376,12 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
 
             lr_used = self.optimizer.param_groups[0]["lr"]
             grad_norm = self._backward_and_step(loss)
-            grad_sum += grad_norm
-            n_batches += 1
+            stepped = getattr(self, "_last_step_applied", True)
+            if stepped and math.isfinite(grad_norm):
+                grad_sum += grad_norm
+                n_grad_steps += 1
+            elif not stepped:
+                skipped_steps += 1
 
             bs = labels.size(0)
             loss_total += loss.item() * bs
@@ -388,16 +394,24 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
                 {
                     "loss": loss.item(),
                     "grad_norm": grad_norm,
+                    "stepped": stepped,
                     "lr": lr_used,
                 },
             )
 
-        return {
+        metrics = {
             "train_loss": loss_total / max(total, 1),
             "train_acc": correct / max(total, 1),
-            "avg_grad_norm": grad_sum / max(n_batches, 1),
+            "avg_grad_norm": (
+                grad_sum / n_grad_steps if n_grad_steps > 0 else float("nan")
+            ),
+            "skipped_steps": skipped_steps,
             "train_total": total,
         }
+        grad_scale = self.precision.get_scale()
+        if grad_scale is not None:
+            metrics["grad_scale"] = grad_scale
+        return metrics
 
     def _validate_epoch(self, epoch: int) -> Dict[str, float]:
         if (

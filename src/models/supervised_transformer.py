@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 from .encoder import Encoder
+from .init_utils import init_linear_and_layernorm, validate_init_std
 
 
 class SupervisedTransformer(nn.Module):
@@ -96,30 +97,15 @@ class SupervisedTransformer(nn.Module):
                 default. If a positive float, encoder and head are
                 initialized uniformly with that std.
         """
-        if init_std is not None:
-            if isinstance(init_std, bool) or not isinstance(init_std, (int, float)):
-                raise TypeError(
-                    f"model.init_std must be a positive float or null; "
-                    f"got {init_std!r} ({type(init_std).__name__})"
-                )
-            if init_std <= 0:
-                raise ValueError(f"model.init_std must be > 0; got {init_std}")
-
-        if init_std is None:
+        validated_std = validate_init_std(init_std)
+        if validated_std is None:
             modules = list(self.head.modules())
             std = 0.02
         else:
             modules = list(self.encoder.modules()) + list(self.head.modules())
-            std = float(init_std)
+            std = validated_std
 
-        for m in modules:
-            if isinstance(m, nn.Linear):
-                nn.init.normal_(m.weight, std=std)
-                if m.bias is not None:
-                    nn.init.zeros_(m.bias)
-            elif isinstance(m, nn.LayerNorm):
-                nn.init.ones_(m.weight)
-                nn.init.zeros_(m.bias)
+        init_linear_and_layernorm(modules, std)
 
     def forward(
         self, x: torch.Tensor, mask: Optional[torch.Tensor] = None

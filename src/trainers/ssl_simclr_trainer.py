@@ -1,6 +1,7 @@
 # src/trainers/ssl_simclr_trainer.py
 
 import logging
+import math
 from typing import Dict, Any, List, Optional
 
 import torch
@@ -17,6 +18,7 @@ from src.data.datasets.ssl import (
 )
 from src.models.ssl.simclr import SimCLR
 from src.models.encoder import Encoder
+from src.models.init_utils import init_linear_and_layernorm, validate_init_std
 from src.models.pooled_encoder import PooledTransformerEncoder
 from src.models.heads import ProjectionHead
 from .base_trainer import BaseTrainer
@@ -399,6 +401,12 @@ class SimCLRExperimentTrainer(BaseTrainer):
             max_len=max_len,
         )
 
+        # Match SupervisedTransformer._init_weights so identical seeds produce
+        # identical starting encoder weights across supervised and SSL runs.
+        init_std = validate_init_std(model_cfg.get("init_std"))
+        if init_std is not None:
+            init_linear_and_layernorm(inner_encoder.modules(), init_std)
+
         encoder = PooledTransformerEncoder(inner_encoder)
 
         projection = ProjectionHead(
@@ -439,7 +447,8 @@ class SimCLRExperimentTrainer(BaseTrainer):
         loss_total = 0.0
         acc_total = 0.0
         grad_sum = 0.0
-        n_batches = 0
+        n_grad_steps = 0
+        skipped_steps = 0
         total_samples = 0
 
         pbar = tqdm(
@@ -454,12 +463,16 @@ class SimCLRExperimentTrainer(BaseTrainer):
             with self.precision.autocast():
                 loss, acc = self.model.training_step(x1, x2)
             grad_norm = self._backward_and_step(loss)
-            grad_sum += grad_norm
+            stepped = getattr(self, "_last_step_applied", True)
+            if stepped and math.isfinite(grad_norm):
+                grad_sum += grad_norm
+                n_grad_steps += 1
+            elif not stepped:
+                skipped_steps += 1
             bs = x1.size(0)
             loss_total += loss.item() * bs
             acc_total += acc.item() * bs
             total_samples += bs
-            n_batches += 1
             pbar.set_postfix(loss=loss.item(), acc=acc.item())
 
             self.cb_runner.on_batch_end(
@@ -468,17 +481,25 @@ class SimCLRExperimentTrainer(BaseTrainer):
                 {
                     "loss": loss.item(),
                     "grad_norm": grad_norm,
+                    "stepped": stepped,
                     "lr": self.optimizer.param_groups[0]["lr"],
                 },
             )
 
         n = max(total_samples, 1)
-        return {
+        metrics = {
             "train_loss": loss_total / n,
             "train_contrastive_acc": acc_total / n,
-            "avg_grad_norm": grad_sum / max(n_batches, 1),
+            "avg_grad_norm": (
+                grad_sum / n_grad_steps if n_grad_steps > 0 else float("nan")
+            ),
+            "skipped_steps": skipped_steps,
             "train_total": total_samples,
         }
+        grad_scale = self.precision.get_scale()
+        if grad_scale is not None:
+            metrics["grad_scale"] = grad_scale
+        return metrics
 
     def _validate_epoch(self, epoch: int) -> Dict[str, float]:
         if (

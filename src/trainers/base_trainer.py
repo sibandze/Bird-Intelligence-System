@@ -613,6 +613,7 @@ class BaseTrainer(ABC):
         ).item()
 
         stepped = self.precision.step(self.optimizer)
+        self._last_step_applied = bool(stepped)
 
         if stepped and self.scheduler and self._scheduler_step_freq == "batch":
             count = self.trainer_state["scheduler_batch_step_count"]

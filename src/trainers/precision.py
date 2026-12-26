@@ -182,6 +182,12 @@ class PrecisionManager:
     # Gradient utilities
     # ==============================================================
 
+    def get_scale(self) -> float | None:
+        """Return the current AMP GradScaler scale, or ``None`` if disabled."""
+        if self.scaler is None:
+            return None
+        return float(self.scaler.get_scale())
+
     def unscale_gradients(self, optimizer):
 
         if self.scaler is not None:

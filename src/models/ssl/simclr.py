@@ -79,7 +79,9 @@ class SimCLR(nn.Module):
         """
         h = self.encoder(x)
         z = self.projection(h)
-        z = F.normalize(z, dim=1, p=2)  # L2 normalize to unit hypersphere
+        # Normalize in FP32 so low-precision projections do not underflow/overflow.
+        with torch.amp.autocast(device_type=z.device.type, enabled=False):
+            z = F.normalize(z.float(), dim=1, p=2)
         return z
 
     def encode(self, x: torch.Tensor) -> torch.Tensor:
@@ -116,29 +118,20 @@ class SimCLR(nn.Module):
         B = z1.shape[0]
         device = z1.device
 
-        # Concatenate all representations
-        z = torch.cat([z1, z2], dim=0)  # [2B, proj_dim]
-
-        # Compute similarity matrix: S[i][j] = z_i^T z_j / τ
-        sim_matrix = torch.matmul(z, z.T) / self.temperature  # [2B, 2B]
-
-        # Mask to remove self-similarity (diagonal)
-        # Set diagonal to -inf so it doesn't contribute to softmax denominator
-        self_mask = torch.eye(2 * B, dtype=torch.bool, device=device)
-        sim_matrix.masked_fill_(self_mask, float("-inf"))
-
-        # Create labels for positive pairs
-        # For view1[i], positive is view2[i] (index i+B in concatenated tensor)
-        # For view2[i], positive is view1[i] (index i in concatenated tensor)
-        positive_indices = torch.cat(
-            [
-                torch.arange(B, 2 * B, device=device),  # view1 positives: i+B
-                torch.arange(0, B, device=device),  # view2 positives: i
-            ]
-        )
-
-        # Cross-entropy with softmax over all 2B-1 negatives
-        loss = F.cross_entropy(sim_matrix, positive_indices)
+        # Compute NT-Xent math strictly in FP32 to avoid FP16 overflow in
+        # matmul / temperature, -inf masking, and softmax cross-entropy.
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            z = torch.cat([z1.float(), z2.float()], dim=0)  # [2B, proj_dim]
+            sim_matrix = torch.matmul(z, z.T) / float(self.temperature)  # [2B, 2B]
+            self_mask = torch.eye(2 * B, dtype=torch.bool, device=device)
+            sim_matrix = sim_matrix.masked_fill(self_mask, float("-inf"))
+            positive_indices = torch.cat(
+                [
+                    torch.arange(B, 2 * B, device=device),
+                    torch.arange(0, B, device=device),
+                ]
+            )
+            loss = F.cross_entropy(sim_matrix, positive_indices)
 
         return loss
 
@@ -154,39 +147,26 @@ class SimCLR(nn.Module):
         B = z1.shape[0]
         device = z1.device
 
-        # Positive pair similarities (z1[i] · z2[i])
-        pos_sim = torch.sum(z1 * z2, dim=1) / self.temperature  # [B]
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            z1_f = z1.float()
+            z2_f = z2.float()
 
-        # Concatenate all embeddings
-        z_all = torch.cat([z1, z2], dim=0)  # [2B, proj_dim]
+            pos_sim = torch.sum(z1_f * z2_f, dim=1) / float(self.temperature)  # [B]
+            z_all = torch.cat([z1_f, z2_f], dim=0)  # [2B, proj_dim]
 
-        # Loss for view1 → view2
-        # Compute z1[i] · z_all[j] for all i, j
-        sim_1 = torch.matmul(z1, z_all.T) / self.temperature  # [B, 2B]
+            sim_1 = torch.matmul(z1_f, z_all.T) / float(self.temperature)  # [B, 2B]
+            mask_1 = torch.zeros(B, 2 * B, dtype=torch.bool, device=device)
+            mask_1[:, :B] = torch.eye(B, dtype=torch.bool, device=device)
+            sim_1 = sim_1.masked_fill(mask_1, float("-inf"))
+            loss_1 = -pos_sim + torch.logsumexp(sim_1, dim=1)  # [B]
 
-        # Mask self-similarity: z1[i] vs z1[i]
-        mask_1 = torch.zeros(B, 2 * B, dtype=torch.bool, device=device)
-        mask_1[:, :B] = torch.eye(
-            B, dtype=torch.bool, device=device
-        )  # Mask diagonal in left block
-        sim_1.masked_fill_(mask_1, float("-inf"))
+            sim_2 = torch.matmul(z2_f, z_all.T) / float(self.temperature)  # [B, 2B]
+            mask_2 = torch.zeros(B, 2 * B, dtype=torch.bool, device=device)
+            mask_2[:, B:] = torch.eye(B, dtype=torch.bool, device=device)
+            sim_2 = sim_2.masked_fill(mask_2, float("-inf"))
+            loss_2 = -pos_sim + torch.logsumexp(sim_2, dim=1)  # [B]
 
-        loss_1 = -pos_sim + torch.logsumexp(sim_1, dim=1)  # [B]
-
-        # Loss for view2 → view1
-        sim_2 = torch.matmul(z2, z_all.T) / self.temperature  # [B, 2B]
-
-        # Mask self-similarity: z2[i] vs z2[i] (in right block, shifted by B)
-        mask_2 = torch.zeros(B, 2 * B, dtype=torch.bool, device=device)
-        mask_2[:, B:] = torch.eye(
-            B, dtype=torch.bool, device=device
-        )  # Mask diagonal in right block
-        sim_2.masked_fill_(mask_2, float("-inf"))
-
-        loss_2 = -pos_sim + torch.logsumexp(sim_2, dim=1)  # [B]
-
-        # Average over both views and batch
-        loss = (loss_1.mean() + loss_2.mean()) / 2
+            loss = (loss_1.mean() + loss_2.mean()) / 2
 
         return loss
 
