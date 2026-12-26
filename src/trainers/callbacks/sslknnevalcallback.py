@@ -40,6 +40,7 @@ class SSLKNNEvalCallback(Callback):
         k: int = 20,
         every_n_epochs: int = 5,
         epochs: int = None,
+        apply_layer_norm: bool = False,
     ):
         """
         Args:
@@ -69,6 +70,7 @@ class SSLKNNEvalCallback(Callback):
         self.val_eval_loader = val_eval_loader
         self.k = k
         self.every_n_epochs = every_n_epochs
+        self.apply_layer_norm = bool(apply_layer_norm)
 
         self._current_epoch: int = -1
         self._disabled = (
@@ -104,6 +106,7 @@ class SSLKNNEvalCallback(Callback):
                 val_loader=self.val_eval_loader,
                 device=trainer.device,
                 k=self.k,
+                apply_layer_norm=self.apply_layer_norm,
             )
         except Exception:
             logger.exception(

@@ -172,8 +172,18 @@ class WandBLoggerCallback(Callback):
 
             if monitor and monitor.startswith("val_acc"):
                 self._wandb_run.summary["best_val_acc"] = best_value
+            elif monitor == "val_knn_acc":
+                self._wandb_run.summary["best_val_knn_acc"] = best_value
             elif monitor == "val_loss":
                 self._wandb_run.summary["best_val_loss"] = best_value
+
+            for state_key in (
+                "best_val_acc_raw",
+                "best_val_macro_f1",
+                "best_val_knn_acc",
+            ):
+                if state_key in state and state[state_key] is not None:
+                    self._wandb_run.summary[state_key] = state[state_key]
 
             if "best_epoch" in state:
                 self._wandb_run.summary["best_epoch"] = state["best_epoch"]

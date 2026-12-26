@@ -349,6 +349,7 @@ class SimCLRExperimentTrainer(BaseTrainer):
                     k=knn_k,
                     every_n_epochs=every_n,
                     epochs=epochs,
+                    apply_layer_norm=bool(knn_cfg.get("apply_layer_norm", False)),
                 )
             )
             self.cb_runner = CallbackRunner(base_cbs)

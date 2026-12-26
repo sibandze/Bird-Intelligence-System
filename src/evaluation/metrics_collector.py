@@ -5,7 +5,7 @@ import json
 import numpy as np
 import torch
 from pathlib import Path
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 from sklearn.metrics import (
     accuracy_score,
     precision_recall_fscore_support,
@@ -18,10 +18,16 @@ import seaborn as sns
 class MetricsCollector:
     """Collects and aggregates evaluation metrics."""
 
-    def __init__(self, output_dir: Path, class_names: List[str]):
+    def __init__(
+        self,
+        output_dir: Path,
+        class_names: List[str],
+        metadata: Optional[Dict[str, Any]] = None,
+    ):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True, parents=True)
         self.class_names = class_names
+        self.metadata = metadata
 
         self.all_preds = []
         self.all_labels = []
@@ -81,10 +87,19 @@ class MetricsCollector:
             labels=range(len(self.class_names)),
         )
 
+        zero_support_classes = [
+            self.class_names[i]
+            for i in range(len(self.class_names))
+            if int(support[i]) == 0
+        ]
+
         self.metrics = {
             "accuracy": float(accuracy),
             "macro_f1": float(macro_f1),
             "weighted_f1": float(weighted_f1),
+            "num_classes": len(self.class_names),
+            "num_samples": int(all_labels.size),
+            "zero_support_classes": zero_support_classes,
             "per_class_precision": {
                 self.class_names[i]: float(precision[i])
                 for i in range(len(self.class_names))
@@ -102,6 +117,8 @@ class MetricsCollector:
             },
             "confusion_matrix": cm.tolist(),
         }
+        if self.metadata is not None:
+            self.metrics["metadata"] = dict(self.metadata)
 
         # Compute top-N confusions
         self._compute_top_confusions(cm)

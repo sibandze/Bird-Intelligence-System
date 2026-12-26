@@ -13,6 +13,7 @@ from typing import Iterable, Sequence
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 
 
@@ -31,6 +32,8 @@ def extract_embeddings(
     model: nn.Module,
     loader: Iterable,
     device: torch.device,
+    *,
+    apply_layer_norm: bool = False,
 ):
     """Return (embeddings, labels, recording_ids) as numpy arrays.
 
@@ -56,6 +59,8 @@ def extract_embeddings(
             out = encode(x)
             if isinstance(out, tuple):
                 out = out[0]
+            if apply_layer_norm:
+                out = F.layer_norm(out.float(), (out.shape[-1],))
             embs.append(out.detach().cpu().float().numpy())
             labs.extend(_to_pylist(y))
             rids.extend(_to_pylist(rc_id))
@@ -119,6 +124,7 @@ def evaluate_knn(
     k: int = 5,
     *,
     l2_normalize: bool = True,
+    apply_layer_norm: bool = False,
 ) -> dict:
     """Recording-level k-NN accuracy / macro-F1 / balanced accuracy.
 
@@ -126,12 +132,20 @@ def evaluate_knn(
     similarity is between normalized *recording* embeddings — a clearly
     defined "cosine similarity of mean-pooled window embeddings".
 
+    When ``apply_layer_norm`` is true, a parameter-free LayerNorm is
+    applied to each window embedding before aggregation (useful for
+    Pre-LN transformer CLS tokens without altering encoder state dicts).
+
     Returns a dict with keys ``val_knn_acc``, ``val_knn_macro_f1``,
     ``val_knn_balanced_acc``. Returns an empty dict when either split
     is empty (e.g. no labeled recordings available).
     """
-    tr_emb, tr_lab, tr_rid = extract_embeddings(model, train_loader, device)
-    va_emb, va_lab, va_rid = extract_embeddings(model, val_loader, device)
+    tr_emb, tr_lab, tr_rid = extract_embeddings(
+        model, train_loader, device, apply_layer_norm=apply_layer_norm
+    )
+    va_emb, va_lab, va_rid = extract_embeddings(
+        model, val_loader, device, apply_layer_norm=apply_layer_norm
+    )
 
     if tr_emb.size == 0 or va_emb.size == 0:
         return {}

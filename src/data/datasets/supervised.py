@@ -23,6 +23,8 @@ class SupervisedBirdSongDataset(BaseSpectrogramDataset):
         label_to_idx: dict = None,
         return_recording_id: bool = False,
         spec_aug_config: dict = None,
+        recording_id_column: str = "rc_id",
+        recording_id_fallback_column: str = "spectrogram_filename",
         **kwargs,
     ):
         super().__init__(df=df, **kwargs)
@@ -64,6 +66,25 @@ class SupervisedBirdSongDataset(BaseSpectrogramDataset):
             )
 
         self.return_recording_id = return_recording_id
+        self.recording_id_column = recording_id_column
+        self.recording_id_fallback_column = recording_id_fallback_column
+
+    def _get_recording_id(self, row: pd.Series, fallback_idx: int):
+        if self.recording_id_column in row.index and pd.notna(
+            row[self.recording_id_column]
+        ):
+            return row[self.recording_id_column]
+        if (
+            self.recording_id_fallback_column
+            and self.recording_id_fallback_column in row.index
+            and pd.notna(row[self.recording_id_fallback_column])
+        ):
+            return row[self.recording_id_fallback_column]
+        raise KeyError(
+            f"Neither {self.recording_id_column!r} nor "
+            f"{self.recording_id_fallback_column!r} found with non-null value "
+            f"for recording row {fallback_idx}."
+        )
 
     def __getitem__(self, idx: int):
         window = self.windows[idx]
@@ -71,7 +92,7 @@ class SupervisedBirdSongDataset(BaseSpectrogramDataset):
         row = self.df.iloc[window.recording_idx]
         y = torch.tensor(self.label_to_idx[row[self.label_column]], dtype=torch.long)
         if self.return_recording_id:
-            return x, y, row["rc_id"]
+            return x, y, self._get_recording_id(row, window.recording_idx)
         return x, y
 
     def get_label_distribution(self) -> dict:

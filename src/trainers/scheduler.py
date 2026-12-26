@@ -107,6 +107,7 @@ def create_scheduler(
     cosine_restart_t0: Optional[int] = None,
     cosine_restart_mult: int = 2,
     one_cycle_pct_start: float = 0.3,
+    mode: str = "min",
 ):
     """
     Create a learning rate scheduler.
@@ -217,10 +218,13 @@ def create_scheduler(
         )
 
     elif scheduler_type == "reduce_on_plateau":
-
+        if mode not in {"min", "max"}:
+            raise ValueError(
+                f"ReduceLROnPlateau mode must be 'min' or 'max'; got {mode!r}"
+            )
         return ReduceLROnPlateau(
             optimizer,
-            mode="min",
+            mode=mode,
             factor=plateau_factor,
             patience=plateau_patience,
             min_lr=min_lr,

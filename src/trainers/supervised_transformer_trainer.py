@@ -231,6 +231,10 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
         # ── Build datasets ─────────────────────────────────────────────
         spectrogram_dir = data_cfg.get("processed_npy_dir")
         mmap_spectrograms = bool(data_cfg.get("mmap_spectrograms", True))
+        recording_id_col = data_cfg.get("recording_id_column", "rc_id")
+        recording_id_fallback_col = data_cfg.get(
+            "recording_id_fallback_column", "spectrogram_filename"
+        )
         train_dataset = SupervisedBirdSongDataset(
             df=train_df,
             label_column=label_col,
@@ -268,6 +272,8 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
                 max_db=self.config["audio"]["max_db"],
                 window_config=eval_window_config,
                 return_recording_id=True,
+                recording_id_column=recording_id_col,
+                recording_id_fallback_column=recording_id_fallback_col,
                 spectrogram_dir=spectrogram_dir,
                 mmap_spectrograms=mmap_spectrograms,
             )
@@ -284,6 +290,8 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
                 max_db=self.config["audio"]["max_db"],
                 window_config=eval_window_config,
                 return_recording_id=True,
+                recording_id_column=recording_id_col,
+                recording_id_fallback_column=recording_id_fallback_col,
                 spectrogram_dir=spectrogram_dir,
                 mmap_spectrograms=mmap_spectrograms,
             )
@@ -533,7 +541,22 @@ class SupervisedTransformerExperimentTrainer(BaseTrainer):
         class_names: list,
     ) -> Dict:
         model.eval()
-        collector = MetricsCollector(self.run_dir, class_names)
+        data_cfg = self.config.get("data", {})
+        exp_cfg = self.config.get("experiment", {})
+        eval_metadata = {
+            "split": "test",
+            "seed": exp_cfg.get("seed"),
+            "num_classes": len(class_names),
+            "label_column": data_cfg.get("label_column"),
+            "full_dataset": data_cfg.get("full_dataset"),
+            "min_samples_per_species": data_cfg.get("min_samples_per_species"),
+            "val_fraction": data_cfg.get("val_fraction"),
+            "test_fraction": data_cfg.get("test_fraction"),
+            "split_by_individual": data_cfg.get("split_by_individual"),
+        }
+        collector = MetricsCollector(
+            self.run_dir, class_names, metadata=eval_metadata
+        )
         all_logits, all_labels, all_rec_ids = [], [], []
 
         with torch.no_grad():

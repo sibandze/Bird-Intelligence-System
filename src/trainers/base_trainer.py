@@ -513,6 +513,7 @@ class BaseTrainer(ABC):
             warmup_steps=warmup_steps,
             total_steps=total_steps,
             min_lr=self.config["training"].get("min_lr", 1e-6),
+            mode=self.best_mode,
         )
         self._scheduler_step_freq = get_scheduler_step_frequency(scheduler_type)
 
@@ -651,6 +652,14 @@ class BaseTrainer(ABC):
             self.trainer_state["best_metric"] = self.best_metric_value
             self.trainer_state["best_epoch"] = self.best_epoch
             self.trainer_state[self.best_monitor] = self.best_metric_value
+            # Record raw metrics alongside smoothed/monitored value at best epoch.
+            for key, state_key in (
+                ("val_acc", "best_val_acc_raw"),
+                ("val_macro_f1", "best_val_macro_f1"),
+                ("val_knn_acc", "best_val_knn_acc"),
+            ):
+                if key in val_metrics and val_metrics[key] is not None:
+                    self.trainer_state[state_key] = val_metrics[key]
         return improved
 
     def _step_scheduler(self, val_metrics: Dict[str, float]):
